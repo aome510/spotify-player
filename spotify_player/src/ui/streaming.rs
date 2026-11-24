@@ -15,145 +15,129 @@ use ratatui::{
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-const FFT_SIZE: usize = 1024;
-/// Number of new samples consumed per FFT frame (overlap = `FFT_SIZE` - `HOP_SIZE`).
-/// At 44100 Hz: 128 samples ≈ 2.9 ms between updates.
+/// 4096 samples give 10.8 Hz bins at 44.1 kHz, enough to tell the bass bands apart.
+const FFT_SIZE: usize = 4096;
+/// New samples consumed per FFT frame (2.9 ms at 44.1 kHz).
 const HOP_SIZE: usize = 128;
-pub const NUM_BANDS: usize = 128;
+const NUM_BANDS: usize = 128;
+/// Frequency range covered by the bands. Music has little content above 16 kHz.
+const MIN_FREQ: f32 = 30.0;
+const MAX_FREQ: f32 = 16_000.0;
+/// Bands are tilted by +3 dB per octave around this frequency. Music loses about
+/// that much as frequency rises, so without the tilt the chart always leans left.
+const TILT_PIVOT_FREQ: f32 = 1_000.0;
+/// Cap on analyzed frames waiting to be shown (3 s of audio). Nothing takes
+/// frames off the queue while the chart is not drawn, e.g. in daemon mode.
+const MAX_PENDING_FRAMES: usize = 1024;
 
 /// Height (in terminal rows) reserved for the audio visualization bar chart.
 pub const VIS_HEIGHT: u16 = 8;
 
-/// Per-FFT-frame decay multiplier for individual bands.
-/// At 44100 Hz / `HOP_SIZE` 128 ≈ 344 hops/s, 0.985^~151 ≈ 1% in ~0.44 s — snappy
-/// enough to track transients, not so slow that it smears.
+/// Per-hop decay of each band: 10% is left after 0.44 s.
 const DECAY_FACTOR: f32 = 0.985;
-/// Slower decay for the peak envelope used for normalization. At 344 hops/s,
-/// 0.9985^x = 0.01 → x ≈ 1535 hops → ~4.5 s. The envelope stays elevated
-/// through quiet passages so the bars reflect genuine relative loudness instead
-/// of always filling to 100%.
+/// Per-hop decay of the peak that bar heights are normalized against: 10% is left
+/// after 4.5 s, so a quiet passage draws lower bars instead of filling the chart.
 const DECAY_FACTOR_PEAK: f32 = 0.9985;
-/// Reference sample rate used by the **render-side** decay helpers
-/// (`decay_for_elapsed`, `peak_decay_for_elapsed`).
-/// The audio sink uses its own `VisualizationSink::sample_rate` field so that
-/// decay timings stay precise if librespot streams at 48 000 Hz instead.
+/// The decay factors apply once per `HOP_SIZE` samples at this rate.
 const SAMPLE_RATE: f32 = 44_100.0;
 
-/// Shared frequency-band state exposed between the audio sink and the UI.
-/// Storing `updated_at` lets the render function apply smooth time-based decay
-/// independent of how often `write()` is called by the audio backend.
-pub struct VisBands {
-    /// Fixed-size array of per-band magnitudes.
-    /// Using `[f32; NUM_BANDS]` instead of `Vec<f32>` means the render-frame
-    /// copy (`let values = guard.values;`) is a plain stack copy with no heap
-    /// allocation.
-    pub values: [f32; NUM_BANDS],
-    /// Wall-clock timestamp of the last `write()` hop that updated `values`.
-    /// The render function reads this to compute time-based inter-frame decay
-    /// without needing to be called at a fixed rate.
-    pub updated_at: Instant,
-    /// Slow-decaying peak envelope used to normalise bar heights.
-    /// Rises instantly to any louder value; decays with `DECAY_FACTOR_PEAK`.
-    /// Kept separate from per-band values so quiet passages look genuinely
-    /// quieter — the VU «breathes» with the music.
-    pub peak_envelope: f32,
-    /// Set to `true` when librespot reports a `Playing` event and `false` on
-    /// `Paused` or `stop()`.  The UI uses this flag to skip rendering (and
-    /// reclaim the screen space) when audio is not being streamed locally.
-    pub is_active: bool,
+/// `per_hop` decay compounded over `elapsed`.
+fn decay(per_hop: f32, elapsed: Duration) -> f32 {
+    per_hop.powf(elapsed.as_secs_f32() * SAMPLE_RATE / HOP_SIZE as f32)
 }
 
-impl VisBands {
-    pub fn new() -> Self {
-        Self {
-            values: [0.0f32; NUM_BANDS],
-            updated_at: Instant::now(),
-            peak_envelope: 1e-6,
-            is_active: false,
-        }
-    }
+/// Frequency bands shared between the audio sink, which writes them, and the UI.
+pub struct VisBands {
+    values: [f32; NUM_BANDS],
+    /// Playback time of the last frame merged into `values`.
+    updated_at: Instant,
+    /// Slowly decaying peak that bar heights are normalized against.
+    peak_envelope: f32,
+    /// `true` while librespot is playing. The UI hides the chart otherwise.
+    pub is_active: bool,
+    /// Analyzed frames with the time their audio plays, oldest first.
+    pending: VecDeque<(Instant, [f32; NUM_BANDS])>,
 }
 
 impl Default for VisBands {
     fn default() -> Self {
-        Self::new()
+        Self {
+            values: [0.0; NUM_BANDS],
+            updated_at: Instant::now(),
+            peak_envelope: 1e-6,
+            is_active: false,
+            pending: VecDeque::new(),
+        }
     }
 }
 
-/// Returns the compound `DECAY_FACTOR` multiplier for the given elapsed wall-clock
-/// duration.
-///
-/// Used **only on the render side** (`render_audio_visualization`) to interpolate
-/// bar heights smoothly between audio-sink updates. It uses the fixed `SAMPLE_RATE`
-/// reference (44 100 Hz); the audio sink inlines its own calculation using
-/// `VisualizationSink::sample_rate` so both sides are independently accurate.
-pub fn decay_for_elapsed(elapsed: std::time::Duration) -> f32 {
-    let elapsed_hops = elapsed.as_secs_f32() * SAMPLE_RATE / HOP_SIZE as f32;
-    DECAY_FACTOR.powf(elapsed_hops)
+impl VisBands {
+    fn push(&mut self, due: Instant, bands: &[f32; NUM_BANDS]) {
+        if self.pending.len() == MAX_PENDING_FRAMES {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((due, *bands));
+    }
+
+    /// Merges every pending frame whose audio has played by `now`.
+    fn advance(&mut self, now: Instant) {
+        while let Some(&(due, fresh)) = self.pending.front() {
+            if due > now {
+                break;
+            }
+            self.pending.pop_front();
+            let elapsed = due.saturating_duration_since(self.updated_at);
+            let band_decay = decay(DECAY_FACTOR, elapsed);
+            for (stored, fresh) in self.values.iter_mut().zip(fresh.iter()) {
+                *stored = (*stored * band_decay).max(*fresh);
+            }
+            let frame_peak = fresh.iter().copied().fold(0.0_f32, f32::max);
+            self.peak_envelope =
+                (self.peak_envelope * decay(DECAY_FACTOR_PEAK, elapsed)).max(frame_peak);
+            self.updated_at = due;
+        }
+    }
 }
 
-/// Returns the compound `DECAY_FACTOR_PEAK` multiplier for the given elapsed
-/// wall-clock duration.
+/// An audio sink wrapper that computes frequency bands from the decoded audio
+/// and forwards every packet unchanged to the real backend.
 ///
-/// Used **only on the render side** to decay the peak-envelope estimate between
-/// audio packets. See `decay_for_elapsed` for the render-vs-sink split.
-pub fn peak_decay_for_elapsed(elapsed: std::time::Duration) -> f32 {
-    let elapsed_hops = elapsed.as_secs_f32() * SAMPLE_RATE / HOP_SIZE as f32;
-    DECAY_FACTOR_PEAK.powf(elapsed_hops)
-}
-
-/// An audio sink wrapper that computes real-time FFT frequency bands from the
-/// decoded audio stream and exposes them via a shared buffer for the UI.
-///
-/// It forwards every audio packet unchanged to the real backend, so playback
-/// is not affected.
+/// The backend queues audio before playing it (rodio holds 0.05 to 0.2 s), so
+/// each frame carries the time its audio plays and the UI shows it from then on.
 pub struct VisualizationSink {
     inner: Box<dyn Sink>,
-    /// Ring-buffer of mono f32 samples waiting to be processed.
-    /// `VecDeque` gives O(1) front-drain instead of Vec's O(remaining) shift.
+    /// Mono samples not yet consumed by a hop. The last one plays at `queued_until`.
     sample_buf: VecDeque<f32>,
-    /// Shared state written every hop and read by the UI render thread.
-    /// Guarded by a `Mutex`; the render path uses `try_lock()` to avoid
-    /// blocking the audio thread.
     bands: Arc<Mutex<VisBands>>,
-    /// Forward FFT plan reused every hop — `rustfft` plans are thread-safe
-    /// and allocation-free once created.
     fft: Arc<dyn rustfft::Fft<f32>>,
-    /// Precomputed Hann window coefficients — computed once in `new()` and
-    /// reused every hop to avoid repeated `cos()` calls in the hot path.
     hann_window: Vec<f32>,
-    /// Reusable FFT input buffer — avoids a `Vec` allocation per hop.
     fft_buf: Vec<Complex<f32>>,
-    /// Reusable magnitude buffer — avoids a `Vec` allocation per hop.
     magnitudes: Vec<f32>,
-    /// Actual audio sample rate in Hz — used for precise hop-based decay
-    /// calculation, since librespot can run at 44100 or 48000 Hz.
     sample_rate: f32,
-    /// Precomputed (start, end) bin-index ranges for each log-scale band.
-    /// Computed once in `new()` so `write()` never runs `powf` per hop.
-    band_ranges: Vec<(usize, usize)>,
-    /// Reusable output buffer for `fill_log_bands` — no `Vec` allocation per hop.
+    band_weights: Vec<Vec<(usize, f32)>>,
     new_bands: [f32; NUM_BANDS],
-    /// Scratch buffer for `smooth_bands` — avoids `to_vec()` allocation per hop.
     smooth_scratch: [f32; NUM_BANDS],
+    /// Estimated time at which all audio written so far has played.
+    queued_until: Instant,
+    /// Output latency the backend cannot report, e.g. Bluetooth.
+    output_latency: Duration,
 }
 
 impl VisualizationSink {
-    /// Create a new `VisualizationSink` wrapping `inner`.
-    ///
-    /// `sample_rate` should match the actual librespot audio format sample rate
-    /// (44100 or 48000 Hz) so that hop-based decay timings are accurate.
-    pub fn new(inner: Box<dyn Sink>, bands: Arc<Mutex<VisBands>>, sample_rate: f32) -> Self {
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let hann_window: Vec<f32> = (0..FFT_SIZE)
+    pub fn new(
+        inner: Box<dyn Sink>,
+        bands: Arc<Mutex<VisBands>>,
+        sample_rate: f32,
+        output_latency: Duration,
+    ) -> Self {
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
+        let hann_window = (0..FFT_SIZE)
             .map(|i| {
                 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos())
             })
             .collect();
-        let band_ranges = precompute_band_ranges(FFT_SIZE / 2, NUM_BANDS);
         Self {
             inner,
             sample_buf: VecDeque::with_capacity(FFT_SIZE * 2),
@@ -163,10 +147,16 @@ impl VisualizationSink {
             fft_buf: vec![Complex::new(0.0, 0.0); FFT_SIZE],
             magnitudes: vec![0.0; FFT_SIZE / 2],
             sample_rate,
-            band_ranges,
-            new_bands: [0.0f32; NUM_BANDS],
-            smooth_scratch: [0.0f32; NUM_BANDS],
+            band_weights: band_weights(sample_rate / FFT_SIZE as f32, FFT_SIZE / 2),
+            new_bands: [0.0; NUM_BANDS],
+            smooth_scratch: [0.0; NUM_BANDS],
+            queued_until: Instant::now(),
+            output_latency,
         }
+    }
+
+    fn samples_duration(&self, samples: usize) -> Duration {
+        Duration::from_secs_f32(samples as f32 / self.sample_rate)
     }
 }
 
@@ -176,96 +166,47 @@ impl Sink for VisualizationSink {
     }
 
     fn stop(&mut self) -> SinkResult<()> {
-        // Zero out the bands and reset normalization when playback stops so the
-        // bars fall to silence and the next session starts with a fresh baseline.
-        let mut g = self.bands.lock();
-        g.values.fill(0.0);
-        g.peak_envelope = 1e-6;
-        g.updated_at = Instant::now();
-        g.is_active = false;
-        drop(g);
+        // rodio plays out its queue before it stops, so the bars stay until then.
+        self.inner.stop()?;
+        *self.bands.lock() = VisBands::default();
         self.sample_buf.clear();
-        self.inner.stop()
+        self.queued_until = Instant::now();
+        Ok(())
     }
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
         if let AudioPacket::Samples(ref samples) = packet {
-            // Samples are interleaved stereo (L, R, L, R, …); mix down to mono f32.
-            self.sample_buf.extend(samples.chunks(2).map(|c| {
-                if c.len() == 2 {
-                    f64::midpoint(c[0], c[1]) as f32
-                } else {
-                    c[0] as f32
-                }
-            }));
+            // Samples are interleaved stereo. Mix them down to mono.
+            let (frames, _) = samples.as_chunks::<2>();
+            self.sample_buf
+                .extend(frames.iter().map(|&[l, r]| f64::midpoint(l, r) as f32));
+            // The backend plays what it is given in real time, so this packet
+            // starts when the queued audio ends, or now if the queue ran dry.
+            self.queued_until =
+                self.queued_until.max(Instant::now()) + self.samples_duration(frames.len());
 
-            // Update vis_bands after EVERY hop (not at the end of the batch).
-            //
-            // Batching reduces mutex contention but delays the first update by the
-            // full packet duration (~46 ms for a 2048-sample packet). With per-hop
-            // updates a transient at the START of a packet is visible within one hop
-            // (~2.9 ms) + render delay (~32 ms) instead of ~78 ms.
-            //
-            // Decay correctness is preserved by using wall-clock elapsed from
-            // vis_bands.updated_at: hops within the same write() call are ~3 ms apart,
-            // so DECAY_FACTOR ^ (~1 hop elapsed) ≈ 0.985 ≈ 1.0 — no peak smearing.
             while self.sample_buf.len() >= FFT_SIZE {
-                // Fill fft_buf using as_slices() to avoid make_contiguous()'s
-                // potential O(n) rotation, and reuse the preallocated buffer.
+                for (dst, (&s, &w)) in self
+                    .fft_buf
+                    .iter_mut()
+                    .zip(self.sample_buf.iter().zip(&self.hann_window))
                 {
-                    let (front, back) = self.sample_buf.as_slices();
-                    if front.len() >= FFT_SIZE {
-                        for (dst, (&s, &w)) in self
-                            .fft_buf
-                            .iter_mut()
-                            .zip(front.iter().zip(self.hann_window.iter()))
-                        {
-                            *dst = Complex::new(s * w, 0.0);
-                        }
-                    } else {
-                        let split = front.len();
-                        for (dst, (&s, &w)) in self.fft_buf[..split]
-                            .iter_mut()
-                            .zip(front.iter().zip(self.hann_window[..split].iter()))
-                        {
-                            *dst = Complex::new(s * w, 0.0);
-                        }
-                        let remaining = FFT_SIZE - split;
-                        for (dst, (&s, &w)) in self.fft_buf[split..].iter_mut().zip(
-                            back[..remaining]
-                                .iter()
-                                .zip(self.hann_window[split..].iter()),
-                        ) {
-                            *dst = Complex::new(s * w, 0.0);
-                        }
-                    }
+                    *dst = Complex::new(s * w, 0.0);
                 }
-
                 self.fft.process(&mut self.fft_buf);
-
-                // Compute magnitudes in place — no allocation per hop.
-                for (mag, c) in self.magnitudes.iter_mut().zip(self.fft_buf.iter()) {
+                for (mag, c) in self.magnitudes.iter_mut().zip(&self.fft_buf) {
                     *mag = c.norm();
                 }
-
-                // Fill pre-allocated band buffers in-place — no Vec allocation per hop.
-                fill_log_bands(&self.magnitudes, &self.band_ranges, &mut self.new_bands);
+                fill_bands(&self.magnitudes, &self.band_weights, &mut self.new_bands);
                 smooth_bands(&mut self.new_bands, &mut self.smooth_scratch);
 
-                // Apply wall-clock decay since the last hop, then rise to any louder value.
-                // Use self.sample_rate for precision (may be 44100 or 48000 Hz).
-                let mut g = self.bands.lock();
-                let elapsed_hops =
-                    g.updated_at.elapsed().as_secs_f32() * self.sample_rate / HOP_SIZE as f32;
-                let decay = DECAY_FACTOR.powf(elapsed_hops);
-                let peak_decay = DECAY_FACTOR_PEAK.powf(elapsed_hops);
-                let frame_peak = self.new_bands.iter().copied().fold(0.0_f32, f32::max);
-                for (stored, fresh) in g.values.iter_mut().zip(self.new_bands.iter()) {
-                    *stored = (*stored * decay).max(*fresh);
-                }
-                g.peak_envelope = (g.peak_envelope * peak_decay).max(frame_peak);
-                g.updated_at = Instant::now();
-                drop(g);
+                // A frame is shown when the center of its window plays.
+                let after_center = self.sample_buf.len() - FFT_SIZE / 2;
+                let played_at = self.queued_until + self.output_latency;
+                let due = played_at
+                    .checked_sub(self.samples_duration(after_center))
+                    .unwrap_or(played_at);
+                self.bands.lock().push(due, &self.new_bands);
 
                 self.sample_buf.drain(..HOP_SIZE);
             }
@@ -275,61 +216,52 @@ impl Sink for VisualizationSink {
     }
 }
 
-/// Precomputes the `(start, end)` FFT bin ranges for each log-scale band.
+/// `(bin, weight)` pairs per band, for log-spaced bands from `MIN_FREQ` to `MAX_FREQ`.
 ///
-/// Called once in `VisualizationSink::new()`; the result is stored and
-/// reused every hop so `write()` never runs `powf` per band per frame.
-/// Bin 0 (DC component) is skipped by starting `used_up_to` at 1.
-fn precompute_band_ranges(num_bins: usize, num_bands: usize) -> Vec<(usize, usize)> {
-    let log_min = 1.0_f64;
-    let log_max = num_bins as f64;
-    let mut used_up_to: usize = 1;
-    let mut ranges = Vec::with_capacity(num_bands);
-    for band in 0..num_bands {
-        if used_up_to >= num_bins {
-            // All bins exhausted — pad remaining bands with a silent dummy range.
-            ranges.push((num_bins - 1, num_bins));
-            continue;
-        }
-        let t_start = band as f64 / num_bands as f64;
-        let t_end = (band + 1) as f64 / num_bands as f64;
-        let natural_start = (log_min * (log_max / log_min).powf(t_start)) as usize;
-        let natural_end = (log_min * (log_max / log_min).powf(t_end)) as usize;
-        // Advance past already-used bins so low-frequency bands do not all
-        // share the same FFT bin and produce an identical flat plateau.
-        let start = natural_start.max(used_up_to).min(num_bins - 1);
-        let end = natural_end.max(start + 1).min(num_bins);
-        used_up_to = end;
-        ranges.push((start, end));
-    }
-    ranges
+/// A band wider than one FFT bin averages the power of its bins. A narrower band,
+/// as in the bass, interpolates between the two bins around its center, so that
+/// neighboring bands do not repeat the same bin. The weights include the tilt.
+fn band_weights(bin_hz: f32, num_bins: usize) -> Vec<Vec<(usize, f32)>> {
+    let ratio = MAX_FREQ / MIN_FREQ;
+    (0..NUM_BANDS)
+        .map(|band| {
+            let lo = MIN_FREQ * ratio.powf(band as f32 / NUM_BANDS as f32) / bin_hz;
+            let hi = MIN_FREQ * ratio.powf((band + 1) as f32 / NUM_BANDS as f32) / bin_hz;
+            let center = (lo * hi).sqrt();
+            let tilt = center * bin_hz / TILT_PIVOT_FREQ;
+            let (start, end) = (lo.round() as usize, (hi.round() as usize).min(num_bins));
+            if end > start + 1 {
+                let weight = tilt / (end - start) as f32;
+                (start..end).map(|bin| (bin, weight)).collect()
+            } else {
+                let bin = (center as usize).min(num_bins - 2);
+                let frac = center - bin as f32;
+                vec![(bin, tilt * (1.0 - frac)), (bin + 1, tilt * frac)]
+            }
+        })
+        .collect()
 }
 
-/// Fills `out` with the RMS magnitude of each log-scale band using the
-/// precomputed bin ranges — no `Vec` allocation and no `powf` per call.
-fn fill_log_bands(magnitudes: &[f32], band_ranges: &[(usize, usize)], out: &mut [f32]) {
-    for (band_val, &(start, end)) in out.iter_mut().zip(band_ranges.iter()) {
-        let len = (end - start) as f32;
-        let sum_sq: f32 = magnitudes[start..end].iter().map(|&v| v * v).sum();
-        *band_val = (sum_sq / len).sqrt();
+/// Fills `out` with each band's weighted RMS magnitude.
+fn fill_bands(magnitudes: &[f32], band_weights: &[Vec<(usize, f32)>], out: &mut [f32]) {
+    for (band_val, weights) in out.iter_mut().zip(band_weights) {
+        let power: f32 = weights
+            .iter()
+            .map(|&(bin, w)| w * magnitudes[bin] * magnitudes[bin])
+            .sum();
+        *band_val = power.sqrt();
     }
 }
 
-/// Applies a single pass of 3-point weighted smoothing [0.25, 0.5, 0.25] across
-/// adjacent bands to reduce per-bin jitter without blurring transients.
-///
-/// `scratch` is a caller-supplied buffer (same length as `bands`) used as a
-/// temporary copy, avoiding a `Vec` allocation on every hop.
+/// Smooths adjacent bands with a [0.25, 0.5, 0.25] kernel to reduce jitter.
+/// `scratch` must be as long as `bands`.
 fn smooth_bands(bands: &mut [f32], scratch: &mut [f32]) {
-    let n = bands.len();
-    if n < 3 {
-        return;
-    }
-    scratch[..n].copy_from_slice(&bands[..n]);
-    for i in 0..n {
-        let prev = scratch[if i > 0 { i - 1 } else { 0 }];
-        let next = scratch[if i + 1 < n { i + 1 } else { n - 1 }];
-        bands[i] = prev * 0.25 + scratch[i] * 0.5 + next * 0.25;
+    scratch.copy_from_slice(bands);
+    let last = bands.len() - 1;
+    for (i, band) in bands.iter_mut().enumerate() {
+        let prev = scratch[i.saturating_sub(1)];
+        let next = scratch[(i + 1).min(last)];
+        *band = prev * 0.25 + scratch[i] * 0.5 + next * 0.25;
     }
 }
 
@@ -362,49 +294,38 @@ fn bar_color(t: f32, low: Color, mid: Color, high: Color) -> Color {
     }
 }
 
-/// Render a frequency-band bar chart using live FFT data from the audio sink.
-///
-/// Draws one bar per column, resampled from the bands, so the chart fills the
-/// area at any width. Heights use a sqrt (perceptual) curve so quiet signals stay visible.
-/// Each bar is coloured by its amplitude using the theme's visualization colors:
-/// `low` (quiet) → `mid` → `high` (loud).
+/// Renders the bands as a bar chart, one bar per column, colored by amplitude
+/// with the theme's `low`, `mid` and `high` visualization colors.
 pub fn render_audio_visualization(
     frame: &mut Frame,
     state: &SharedState,
     theme: &config::Theme,
     rect: Rect,
 ) {
-    // display_decay interpolates bar heights smoothly between write() calls.
-    // We normalise against peak_envelope (NOT the per-frame peak), so display_decay
-    // no longer cancels out and bars genuinely fade between audio packets.
-    //
-    // vis_bands is only Some when enable_audio_visualization is true.
     let Some(vis_lock) = state.vis_bands.as_ref() else {
         return;
     };
-    let guard = vis_lock.lock();
+    let mut guard = vis_lock.lock();
     if !guard.is_active {
         return;
     }
-    let display_decay = decay_for_elapsed(guard.updated_at.elapsed());
-    let peak_norm =
-        (guard.peak_envelope * peak_decay_for_elapsed(guard.updated_at.elapsed())).max(1e-6);
-    // Copy the fixed-size array by value — no heap allocation.
+    let now = Instant::now();
+    guard.advance(now);
+    // Decay since the last played frame, so the bars keep falling between frames.
+    let elapsed = now.saturating_duration_since(guard.updated_at);
+    let display_decay = decay(DECAY_FACTOR, elapsed);
+    let peak_norm = (guard.peak_envelope * decay(DECAY_FACTOR_PEAK, elapsed)).max(1e-6);
     let values = guard.values;
     drop(guard);
     let vis_colors = theme.visualization();
-    // Multiply by 8 to use ratatui's eighth-block characters (▁▂▃▄▅▆▇█),
-    // giving 8× the resolution of whole terminal rows.
+    // ratatui draws bars in eighths of a row (▁▂▃▄▅▆▇█).
     let max_val = u64::from(rect.height) * 8;
 
     let bars: Vec<Bar> = resample_bands(&values, (rect.width as usize).max(1))
         .into_iter()
         .map(|value| {
-            // Normalise against the slow peak envelope, then apply inter-frame decay.
-            // Sqrt (gamma 0.5) scaling boosts quiet signals without clipping louds.
-            let norm = ((value * display_decay) / peak_norm)
-                .clamp(0.0, 1.0)
-                .powf(0.5);
+            // The square root lifts quiet bands so they stay visible.
+            let norm = (value * display_decay / peak_norm).clamp(0.0, 1.0).sqrt();
             let val = (norm * max_val as f32) as u64;
             Bar::default()
                 .value(val)
@@ -428,8 +349,8 @@ pub fn render_audio_visualization(
 }
 
 /// Resamples `bands` to `columns` values so the chart fills the full width.
-/// Wider charts interpolate linearly between neighbouring bands; narrower charts
-/// average the bands that share a column, so short spikes are not dropped.
+/// A wider chart interpolates between neighboring bands. A narrower chart
+/// averages the bands that share a column, so short spikes are not dropped.
 fn resample_bands(bands: &[f32], columns: usize) -> Vec<f32> {
     let len = bands.len();
     if columns >= len {
@@ -455,7 +376,67 @@ fn resample_bands(bands: &[f32], columns: usize) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::resample_bands;
+    use super::*;
+
+    struct NullSink;
+
+    impl Sink for NullSink {
+        fn write(&mut self, _: AudioPacket, _: &mut Converter) -> SinkResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pink_noise_draws_flat_bands() {
+        // The magnitude of pink noise falls by 3 dB per octave.
+        let magnitudes: Vec<f32> = (0..FFT_SIZE / 2)
+            .map(|k| if k == 0 { 0.0 } else { (k as f32).powf(-0.5) })
+            .collect();
+        let weights = band_weights(SAMPLE_RATE / FFT_SIZE as f32, FFT_SIZE / 2);
+        let mut bands = [0.0; NUM_BANDS];
+        fill_bands(&magnitudes, &weights, &mut bands);
+        let db: Vec<f32> = bands.iter().map(|v| 20.0 * v.log10()).collect();
+        let spread = db.iter().copied().fold(f32::MIN, f32::max)
+            - db.iter().copied().fold(f32::MAX, f32::min);
+        assert!(spread < 1.5, "pink noise spread is {spread} dB");
+    }
+
+    #[test]
+    fn frames_show_only_once_played() {
+        let mut vis = VisBands::default();
+        let t0 = vis.updated_at;
+        vis.push(t0 + Duration::from_millis(100), &[1.0; NUM_BANDS]);
+        vis.advance(t0 + Duration::from_millis(50));
+        assert_eq!(vis.values, [0.0; NUM_BANDS]);
+        vis.advance(t0 + Duration::from_millis(100));
+        assert_eq!(vis.values, [1.0; NUM_BANDS]);
+    }
+
+    #[test]
+    fn frames_are_due_when_their_audio_plays() {
+        let bands = Arc::new(Mutex::new(VisBands::default()));
+        let latency = Duration::from_millis(200);
+        let mut sink =
+            VisualizationSink::new(Box::new(NullSink), Arc::clone(&bands), SAMPLE_RATE, latency);
+        let window = sink.samples_duration(FFT_SIZE);
+        let mut converter = Converter::new(None);
+        let start = Instant::now();
+        // Two packets of one window each. The second queues behind the first.
+        for _ in 0..2 {
+            let packet = AudioPacket::Samples(vec![0.5; FFT_SIZE * 2]);
+            sink.write(packet, &mut converter).unwrap();
+        }
+
+        let vis = bands.lock();
+        let first = vis.pending.front().unwrap().0;
+        let last = vis.pending.back().unwrap().0;
+        let tolerance = Duration::from_millis(1);
+        // The first frame is due when the center of the first window plays.
+        assert!(first + tolerance >= start + window / 2 + latency);
+        // The last frame is centered on the second window, one window later.
+        let gap = last.duration_since(first);
+        assert!(gap.abs_diff(window) < tolerance, "{gap:?}");
+    }
 
     #[test]
     fn resample_same_width_is_identity() {
