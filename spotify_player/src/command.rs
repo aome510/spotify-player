@@ -37,6 +37,8 @@ pub enum Command {
     PageSelectPreviousOrScrollUp,
     SelectFirstOrScrollToTop,
     SelectLastOrScrollToBottom,
+    SelectLeft,
+    SelectRight,
 
     JumpToCurrentTrackInContext,
     ChooseSelected,
@@ -332,6 +334,8 @@ impl Command {
             Self::SelectLastOrScrollToBottom => {
                 "select the last item in a list/table or scroll to the bottom"
             }
+            Self::SelectLeft => "select the item to the left in a grid",
+            Self::SelectRight => "select the item to the right in a grid",
             Self::ChooseSelected => "choose the selected item and act on it",
             Self::JumpToCurrentTrackInContext => "jump to the current track in the context",
             Self::RefreshPlayback => "manually refresh the current playback",

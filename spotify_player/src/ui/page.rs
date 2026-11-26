@@ -450,6 +450,20 @@ pub fn render_library_page(
         _ => return,
     };
 
+    #[cfg(feature = "image")]
+    if config::library_shows_covers() {
+        render_library_grid(
+            is_active,
+            frame,
+            state,
+            &data,
+            ui,
+            rect,
+            curr_context_uri.as_deref(),
+        );
+        return;
+    }
+
     // 2. Construct the page's layout
     // Split the library page into 3 windows:
     // - a playlists window
@@ -575,6 +589,88 @@ pub fn render_library_page(
         n_artists,
         &mut page_state.followed_artist_list,
     );
+}
+
+/// Render the Library page as one grid of cover images, below a row of filter chips.
+#[cfg(feature = "image")]
+fn render_library_grid(
+    is_active: bool,
+    frame: &mut Frame,
+    state: &SharedState,
+    data: &DataReadGuard,
+    ui: &mut UIStateGuard,
+    rect: Rect,
+    curr_context_uri: Option<&str>,
+) {
+    use crate::state::LibraryGridFilter;
+    use crate::ui::thumbnails::{GridItem, GridView};
+    use ratatui::text::Span;
+
+    let PageState::Library { state: page_state } = ui.current_page() else {
+        return;
+    };
+    let (filter, folder_id) = (page_state.grid_filter, page_state.playlist_folder_id);
+
+    let rect = construct_and_render_block("Library", &ui.theme, Borders::ALL, frame, rect);
+    let [chips_rect, _, grid_rect] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(rect);
+
+    let chips = [
+        (LibraryGridFilter::All, "All"),
+        (LibraryGridFilter::Playlists, "Playlists"),
+        (LibraryGridFilter::Albums, "Albums"),
+        (LibraryGridFilter::Artists, "Artists"),
+    ]
+    .into_iter()
+    .flat_map(|(f, name)| {
+        let style = if f == filter {
+            ui.theme.selection(true)
+        } else {
+            ui.theme.playlist_desc()
+        };
+        [Span::styled(format!(" {name} "), style), Span::raw(" ")]
+    })
+    .collect::<Vec<_>>();
+    frame.render_widget(Line::from(chips), chips_rect);
+
+    let items = ui
+        .search_filtered_items(&data.user_data.library_items(filter, folder_id))
+        .into_iter()
+        .map(|item| GridItem {
+            name: to_bidi_string(&item.name()),
+            detail: to_bidi_string(&item.detail()),
+            image_url: item.image_url().map(String::from),
+            is_playing: item
+                .context_id()
+                .is_some_and(|id| curr_context_uri == Some(id.uri().as_str())),
+        })
+        .collect::<Vec<_>>();
+
+    // borrow the page state, theme, picker and thumbnail store as separate fields
+    let ui = &mut **ui;
+    let Some(PageState::Library { state: page_state }) = ui.history.last_mut() else {
+        return;
+    };
+    let selected = page_state
+        .grid
+        .selected()
+        .unwrap_or(0)
+        .min(items.len().saturating_sub(1));
+    page_state.grid.select(Some(selected));
+    let view = GridView {
+        area: grid_rect,
+        items,
+        is_active,
+        selected,
+        offset: page_state.grid.offset_mut(),
+    };
+    ui.grid_columns = ui
+        .thumbnails
+        .render_grid(frame, state, data, &ui.theme, &ui.picker, view);
 }
 
 pub fn render_browse_page(
@@ -984,7 +1080,7 @@ fn render_artist_context_page_windows(
     let is_albums_active = is_active && focus_state == ArtistFocusState::Albums;
     let n_albums = albums.len();
     let album_rows = albums
-        .into_iter()
+        .iter()
         .map(|a| {
             Row::new(vec![
                 Cell::from(a.release_date.clone()),
@@ -1017,7 +1113,7 @@ fn render_artist_context_page_windows(
     // artist list widget
     let (artist_list, n_artists) = {
         let artist_items = artists
-            .into_iter()
+            .iter()
             .map(|a| (a.name.clone(), false))
             .collect::<Vec<_>>();
 
@@ -1054,6 +1150,37 @@ fn render_artist_context_page_windows(
         true,
     );
 
+    #[cfg(feature = "image")]
+    if config::library_shows_covers() {
+        use crate::ui::thumbnails::GridItem;
+
+        let album_items = albums.iter().map(|a| GridItem {
+            name: to_bidi_string(&a.name),
+            detail: format!("{} • {}", a.album_type(), a.year()),
+            image_url: a.image_url.clone(),
+            is_playing: false,
+        });
+        let artist_items = artists.iter().map(|a| GridItem {
+            name: to_bidi_string(&a.name),
+            detail: String::new(),
+            image_url: a.image_url.clone(),
+            is_playing: false,
+        });
+        let windows = [
+            (ArtistFocusState::Albums, albums_rect, album_items.collect()),
+            (
+                ArtistFocusState::RelatedArtists,
+                related_artists_rect,
+                artist_items.collect(),
+            ),
+        ];
+        for (window, rect, items) in windows {
+            let is_active = is_active && focus_state == window;
+            render_artist_page_grid(is_active, frame, state, data, ui, (window, rect), items);
+        }
+        return;
+    }
+
     let PageState::Context {
         state:
             Some(ContextPageUIState::Artist {
@@ -1066,7 +1193,6 @@ fn render_artist_context_page_windows(
     else {
         return;
     };
-
     utils::render_table_window(frame, albums_table, albums_rect, n_albums, album_table);
     utils::render_list_window(
         frame,
@@ -1075,6 +1201,57 @@ fn render_artist_context_page_windows(
         n_artists,
         related_artist_list,
     );
+}
+
+/// Render the artist page's Albums or Related Artists window, given as `(window, rect)`, as a
+/// grid of cover images.
+#[cfg(feature = "image")]
+fn render_artist_page_grid(
+    is_active: bool,
+    frame: &mut Frame,
+    state: &SharedState,
+    data: &DataReadGuard,
+    ui: &mut UIStateGuard,
+    (window, rect): (ArtistFocusState, Rect),
+    items: Vec<crate::ui::thumbnails::GridItem>,
+) {
+    // borrow the page state, theme, picker and thumbnail store as separate fields
+    let ui = &mut **ui;
+    let Some(PageState::Context {
+        state:
+            Some(ContextPageUIState::Artist {
+                album_table,
+                related_artist_list,
+                ..
+            }),
+        ..
+    }) = ui.history.last_mut()
+    else {
+        return;
+    };
+    let last = items.len().saturating_sub(1);
+    let (selected, offset) = if window == ArtistFocusState::Albums {
+        let selected = album_table.selected().unwrap_or(0).min(last);
+        album_table.select(Some(selected));
+        (selected, album_table.offset_mut())
+    } else {
+        let selected = related_artist_list.selected().unwrap_or(0).min(last);
+        related_artist_list.select(Some(selected));
+        (selected, related_artist_list.offset_mut())
+    };
+    let view = crate::ui::thumbnails::GridView {
+        area: rect,
+        items,
+        is_active,
+        selected,
+        offset,
+    };
+    let columns = ui
+        .thumbnails
+        .render_grid(frame, state, data, &ui.theme, &ui.picker, view);
+    if is_active {
+        ui.grid_columns = columns;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

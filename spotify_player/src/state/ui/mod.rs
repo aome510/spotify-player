@@ -59,6 +59,11 @@ pub struct UIState {
     pub last_cover_image_render_info: ImageRenderInfo,
 
     #[cfg(feature = "image")]
+    pub thumbnails: crate::ui::thumbnails::ThumbnailStore,
+    /// Items per row of the last rendered grid, for row-wise navigation.
+    pub grid_columns: usize,
+
+    #[cfg(feature = "image")]
     pub picker: Picker,
 }
 
@@ -134,6 +139,10 @@ impl Default for UIState {
 
             #[cfg(feature = "image")]
             last_cover_image_render_info: ImageRenderInfo::default(),
+
+            #[cfg(feature = "image")]
+            thumbnails: crate::ui::thumbnails::ThumbnailStore::default(),
+            grid_columns: 1,
 
             // Will be reinitialize later in ui/mod.rs after init_ui()
             #[cfg(feature = "image")]

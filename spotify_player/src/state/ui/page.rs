@@ -61,6 +61,9 @@ pub struct LibraryPageUIState {
     pub followed_artist_list: ListState,
     pub focus: LibraryFocusState,
     pub playlist_folder_id: usize,
+    /// Selection and scroll offset (in rows) of the `Grid` and `CoverList` views.
+    pub grid: ListState,
+    pub grid_filter: LibraryGridFilter,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +111,15 @@ pub enum LibraryFocusState {
     Playlists,
     SavedAlbums,
     FollowedArtists,
+}
+
+/// Which items the Library page's `Grid` and `CoverList` views show.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LibraryGridFilter {
+    All,
+    Playlists,
+    Albums,
+    Artists,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -177,22 +189,17 @@ impl PageState {
     /// The currently focused window state of the page.
     pub fn focus_window_state_mut(&mut self) -> Option<MutableWindowState<'_>> {
         match self {
-            Self::Library {
-                state:
-                    LibraryPageUIState {
-                        playlist_list,
-                        saved_album_list,
-                        followed_artist_list,
-                        focus,
-                        ..
-                    },
-            } => Some(match focus {
-                LibraryFocusState::Playlists => MutableWindowState::List(playlist_list),
-                LibraryFocusState::SavedAlbums => MutableWindowState::List(saved_album_list),
-                LibraryFocusState::FollowedArtists => {
-                    MutableWindowState::List(followed_artist_list)
-                }
-            }),
+            Self::Library { state } => Some(MutableWindowState::List(
+                if crate::config::library_shows_covers() {
+                    &mut state.grid
+                } else {
+                    match state.focus {
+                        LibraryFocusState::Playlists => &mut state.playlist_list,
+                        LibraryFocusState::SavedAlbums => &mut state.saved_album_list,
+                        LibraryFocusState::FollowedArtists => &mut state.followed_artist_list,
+                    }
+                },
+            )),
             Self::Search {
                 state:
                     SearchPageUIState {
@@ -253,6 +260,23 @@ impl PageState {
 }
 
 impl LibraryPageUIState {
+    /// Move focus to the next window, or to the next filter in the `Grid` and `CoverList` views.
+    fn focus_next(&mut self) {
+        if crate::config::library_shows_covers() {
+            self.grid_filter.next();
+        } else {
+            self.focus.next();
+        }
+    }
+
+    fn focus_previous(&mut self) {
+        if crate::config::library_shows_covers() {
+            self.grid_filter.previous();
+        } else {
+            self.focus.previous();
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             playlist_list: ListState::default(),
@@ -260,6 +284,8 @@ impl LibraryPageUIState {
             followed_artist_list: ListState::default(),
             focus: LibraryFocusState::Playlists,
             playlist_folder_id: 0,
+            grid: ListState::default(),
+            grid_filter: LibraryGridFilter::All,
         }
     }
 }
@@ -361,10 +387,7 @@ impl Focusable for PageState {
                 state: SearchPageUIState { focus, .. },
                 ..
             } => focus.next(),
-            Self::Library {
-                state: LibraryPageUIState { focus, .. },
-                ..
-            } => focus.next(),
+            Self::Library { state } => state.focus_next(),
             Self::Context {
                 state: Some(ContextPageUIState::Artist { focus, .. }),
                 ..
@@ -384,10 +407,7 @@ impl Focusable for PageState {
                 state: SearchPageUIState { focus, .. },
                 ..
             } => focus.previous(),
-            Self::Library {
-                state: LibraryPageUIState { focus, .. },
-                ..
-            } => focus.previous(),
+            Self::Library { state } => state.focus_previous(),
             Self::Context {
                 state: Some(ContextPageUIState::Artist { focus, .. }),
                 ..
@@ -429,6 +449,14 @@ impl_focusable!(
     [Playlists, SavedAlbums],
     [SavedAlbums, FollowedArtists],
     [FollowedArtists, Playlists]
+);
+
+impl_focusable!(
+    LibraryGridFilter,
+    [All, Playlists],
+    [Playlists, Albums],
+    [Albums, Artists],
+    [Artists, All]
 );
 
 impl_focusable!(

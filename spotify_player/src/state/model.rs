@@ -699,6 +699,79 @@ impl std::fmt::Display for PlaylistFolderItem {
 
 impl BidiDisplay for PlaylistFolderItem {}
 
+/// An item of the Library page's `Grid` and `CoverList` views, which mix item types.
+#[derive(Clone, Copy, Debug)]
+pub enum LibraryItem<'a> {
+    Playlist(&'a PlaylistFolderItem),
+    Album(&'a Album),
+    Artist(&'a Artist),
+}
+
+impl LibraryItem<'_> {
+    #[cfg(feature = "image")]
+    pub fn name(&self) -> String {
+        match self {
+            Self::Playlist(PlaylistFolderItem::Playlist(p)) => p.name.clone(),
+            Self::Playlist(folder) => folder.to_string(),
+            Self::Album(a) => a.name.clone(),
+            Self::Artist(a) => a.name.clone(),
+        }
+    }
+
+    /// The item's type and owner, e.g. "Album • Quincy Jones".
+    #[cfg(feature = "image")]
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Playlist(PlaylistFolderItem::Playlist(p)) => format!("Playlist • {}", p.owner.0),
+            Self::Playlist(PlaylistFolderItem::Folder(_)) => "Folder".to_string(),
+            Self::Album(a) => format!("Album • {}", map_join(&a.artists, |a| &a.name, ", ")),
+            Self::Artist(_) => "Artist".to_string(),
+        }
+    }
+
+    #[cfg(feature = "image")]
+    pub fn image_url(&self) -> Option<&str> {
+        match self {
+            Self::Playlist(PlaylistFolderItem::Playlist(p)) => p.image_url.as_deref(),
+            Self::Playlist(PlaylistFolderItem::Folder(_)) => None,
+            Self::Album(a) => a.image_url.as_deref(),
+            Self::Artist(a) => a.image_url.as_deref(),
+        }
+    }
+
+    /// The context the item opens, `None` for a playlist folder.
+    pub fn context_id(&self) -> Option<ContextId> {
+        match self {
+            Self::Playlist(PlaylistFolderItem::Playlist(p)) => {
+                Some(ContextId::Playlist(p.id.clone()))
+            }
+            Self::Playlist(PlaylistFolderItem::Folder(_)) => None,
+            Self::Album(a) => Some(ContextId::Album(a.id.clone())),
+            Self::Artist(a) => Some(ContextId::Artist(a.id.clone())),
+        }
+    }
+}
+
+impl std::fmt::Display for LibraryItem<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Playlist(p) => p.fmt(f),
+            Self::Album(a) => a.fmt(f),
+            Self::Artist(a) => a.fmt(f),
+        }
+    }
+}
+
+impl From<LibraryItem<'_>> for crate::command::ActionContext {
+    fn from(item: LibraryItem<'_>) -> Self {
+        match item {
+            LibraryItem::Playlist(p) => p.clone().into(),
+            LibraryItem::Album(a) => a.clone().into(),
+            LibraryItem::Artist(a) => a.clone().into(),
+        }
+    }
+}
+
 impl From<rspotify::model::category::Category> for Category {
     fn from(c: rspotify::model::category::Category) -> Self {
         Self {

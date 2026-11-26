@@ -32,10 +32,17 @@ mod popup;
 pub mod single_line_input;
 #[cfg(feature = "streaming")]
 pub mod streaming;
+#[cfg(feature = "image")]
+pub mod thumbnails;
 pub mod utils;
 
 /// Run the application UI
-pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
+#[cfg_attr(not(feature = "image"), allow(unused_variables))]
+pub fn run(
+    state: &SharedState,
+    mut terminal: Terminal,
+    client_pub: &flume::Sender<crate::client::ClientRequest>,
+) -> Result<()> {
     let ui_refresh_duration = std::time::Duration::from_millis(
         config::get_config().app_config.app_refresh_duration_in_ms,
     );
@@ -68,6 +75,14 @@ pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
                 render_application(frame, state, &mut ui, rect);
             }) {
                 tracing::error!("Failed to render the application: {err:#}");
+            }
+
+            #[cfg(feature = "image")]
+            for url in ui.thumbnails.take_image_requests() {
+                if let Err(err) = client_pub.send(crate::client::ClientRequest::LoadThumbnail(url))
+                {
+                    tracing::error!("Failed to request a thumbnail: {err:#}");
+                }
             }
         }
 

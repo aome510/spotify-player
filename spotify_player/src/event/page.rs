@@ -51,10 +51,19 @@ fn handle_action_for_library_page(
     state: &SharedState,
 ) -> Result<bool> {
     let data = state.data.read();
-    let (focus_state, folder_id) = match ui.current_page() {
-        PageState::Library { state } => (state.focus, state.playlist_folder_id),
+    let (focus_state, folder_id, grid_filter) = match ui.current_page() {
+        PageState::Library { state } => (state.focus, state.playlist_folder_id, state.grid_filter),
         _ => anyhow::bail!("expect a library page state"),
     };
+    if config::library_shows_covers() {
+        return window::handle_action_for_selected_item(
+            action,
+            &ui.search_filtered_items(&data.user_data.library_items(grid_filter, folder_id)),
+            &data,
+            ui,
+            client_pub,
+        );
+    }
     match focus_state {
         LibraryFocusState::Playlists => window::handle_action_for_selected_item(
             action,
@@ -154,6 +163,21 @@ fn handle_command_for_library_page(
         data.user_data
             .saved_albums
             .sort_by_key(|a| std::cmp::Reverse(a.added_at));
+    }
+
+    if config::library_shows_covers() {
+        let PageState::Library { state: page_state } = ui.current_page() else {
+            anyhow::bail!("expect a library page state");
+        };
+        let filter = page_state.grid_filter;
+        let data = state.data.read();
+        return window::handle_command_for_library_grid(
+            command,
+            &ui.search_filtered_items(&data.user_data.library_items(filter, folder_id)),
+            &data,
+            ui,
+            client_pub,
+        );
     }
 
     match focus_state {

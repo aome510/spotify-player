@@ -208,7 +208,8 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
         // application UI task
         std::thread::Builder::new().name("ui".to_string()).spawn({
             let state = state.clone();
-            move || ui::run(&state, terminal)
+            let client_pub = client_pub.clone();
+            move || ui::run(&state, terminal, &client_pub)
         })?;
     }
 

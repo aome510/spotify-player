@@ -350,6 +350,20 @@ Image rendering examples:
 
 ![others](https://user-images.githubusercontent.com/40011582/172967325-d2098037-e19e-440a-a38a-5b076253ecb1.png)
 
+#### Library covers
+
+With the `image` feature, the library page can show cover images. Set `view` in the [layout configuration](docs/config.md#layout-configuration):
+
+```toml
+[layout]
+library = { view = "Grid" } # or "CoverList"
+```
+
+- `Grid` shows playlists, albums and artists as one grid of covers. `CoverList` shows them as one list with a small cover on each row.
+- `FocusNextWindow` (`tab`) and `FocusPreviousWindow` (`backtab`) switch between all items, playlists, albums and artists.
+- In a grid, `SelectNextOrScrollDown`/`SelectPreviousOrScrollUp` move by a row and `SelectLeft`/`SelectRight` by an item.
+- The artist page shows the artist's albums and related artists the same way.
+
 #### Pixelate
 
 For a pixelated look, enable the `pixelate` feature (also enables `image`):
@@ -358,7 +372,7 @@ For a pixelated look, enable the `pixelate` feature (also enables `image`):
 cargo install spotify_player --features pixelate
 ```
 
-Adjust the pixelation with the `cover_img_pixels` config option.
+Adjust the pixelation with the `cover_img_pixels` config option. It also applies to the library covers.
 
 | `cover_img_pixels` | `8`                                                                                                                 | `16`                                                                                                                  | `32`                                                                                                                  | `64`                                                                                                                  |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
@@ -471,6 +485,8 @@ List of supported commands:
 | `PageSelectPreviousOrScrollUp`  | select the previous page item in a list/table or scroll a page up (supports vim-style count: 2C-b)  | `page_up`, `C-b`   |
 | `SelectFirstOrScrollToTop`      | select the first item in a list/table or scroll to the top                                          | `g g`, `home`      |
 | `SelectLastOrScrollToBottom`    | select the last item in a list/table or scroll to the bottom                                        | `G`, `end`         |
+| `SelectLeft`                    | select the item to the left in a grid                                                               | `left`             |
+| `SelectRight`                   | select the item to the right in a grid                                                              | `right`            |
 | `ChooseSelected`                | choose the selected item                                                                            | `enter`            |
 | `RefreshPlayback`               | manually refresh the current playback                                                               | `r`                |
 | `RestartIntegratedClient`       | restart the integrated client (`streaming` feature only)                                            | `R`                |
