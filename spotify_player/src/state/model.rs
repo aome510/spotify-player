@@ -160,6 +160,8 @@ pub struct Album {
     pub artists: Vec<Artist>,
     pub typ: Option<rspotify::model::AlbumType>,
     pub added_at: u64,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -167,6 +169,8 @@ pub struct Album {
 pub struct Artist {
     pub id: ArtistId<'static>,
     pub name: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -181,6 +185,8 @@ pub struct Playlist {
     #[serde(default)]
     pub current_folder_id: usize,
     pub snapshot_id: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -452,6 +458,7 @@ impl Album {
                     _ => None,
                 }),
             added_at: 0,
+            image_url: thumbnail_url(&album.images),
         })
     }
 
@@ -482,6 +489,7 @@ impl From<rspotify::model::FullAlbum> for Album {
             artists: from_simplified_artists_to_artists(album.artists),
             typ: Some(album.album_type),
             added_at: 0,
+            image_url: thumbnail_url(&album.images),
         }
     }
 }
@@ -514,6 +522,7 @@ impl Artist {
         Some(Self {
             id: artist.id?,
             name: artist.name,
+            image_url: None,
         })
     }
 }
@@ -523,6 +532,7 @@ impl From<rspotify::model::FullArtist> for Artist {
         Self {
             name: artist.name,
             id: artist.id,
+            image_url: thumbnail_url(&artist.images),
         }
     }
 }
@@ -531,6 +541,19 @@ impl std::fmt::Display for Artist {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.name)
     }
+}
+
+/// Picks the image to show as a list or grid thumbnail: the smallest one at least
+/// `MIN_THUMBNAIL_WIDTH` wide, square if possible (albums can list video frames), else the first (Spotify lists the largest first and
+/// may omit sizes).
+fn thumbnail_url(images: &[rspotify::model::Image]) -> Option<String> {
+    const MIN_THUMBNAIL_WIDTH: u32 = 300;
+    images
+        .iter()
+        .filter(|i| i.width.is_some_and(|w| w >= MIN_THUMBNAIL_WIDTH))
+        .min_by_key(|i| (i.width != i.height, i.width))
+        .or(images.first())
+        .map(|i| i.url.clone())
 }
 
 /// a helper function to convert a vector of `rspotify::model::SimplifiedArtist`
@@ -558,6 +581,7 @@ impl From<rspotify::model::SimplifiedPlaylist> for Playlist {
             ),
             desc: String::new(),
             current_folder_id: 0,
+            image_url: thumbnail_url(&playlist.images),
             snapshot_id: playlist.snapshot_id,
         }
     }
@@ -580,6 +604,7 @@ impl From<rspotify::model::FullPlaylist> for Playlist {
             ),
             desc,
             current_folder_id: 0,
+            image_url: thumbnail_url(&playlist.images),
             snapshot_id: playlist.snapshot_id,
         }
     }
@@ -780,5 +805,63 @@ impl From<librespot_metadata::lyrics::Lyrics> for Lyrics {
             .collect::<Vec<_>>();
         lines.sort_by_key(|l| l.0);
         Self { lines, synced }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_caches_without_image_url_still_load() {
+        let artist: Artist =
+            serde_json::from_str(r#"{"id": "4GvOygVQquMaPm8oAc0vXi", "name": "The Streets"}"#)
+                .unwrap();
+        assert_eq!(artist.image_url, None);
+
+        let album: Album = serde_json::from_str(
+            r#"{"id": "3L8MoPAuZ6R2kijoR0Hi2Q", "release_date": "1963-01-01", "name": "Plays Hip Hits",
+                "artists": [{"id": "3rxIQc9kWT6Ueg4BhnOwRK", "name": "Quincy Jones"}],
+                "typ": "album", "added_at": 1778563706}"#,
+        )
+        .unwrap();
+        assert_eq!(album.image_url, None);
+
+        let playlist: Playlist = serde_json::from_str(
+            r#"{"id": "37i9dQZF1DWVw7xU7q62kt", "collaborative": false, "name": "Jazzy Beats",
+                "owner": ["Spotify", "spotify"], "desc": "", "current_folder_id": 0,
+                "snapshot_id": "AAAAAIYr"}"#,
+        )
+        .unwrap();
+        assert_eq!(playlist.image_url, None);
+    }
+
+    #[test]
+    fn thumbnail_url_prefers_smallest_image_at_least_300px() {
+        let image = |url: &str, width: Option<u32>| rspotify::model::Image {
+            url: url.to_string(),
+            width,
+            height: width,
+        };
+        let images = [
+            image("640", Some(640)),
+            image("300", Some(300)),
+            image("64", Some(64)),
+        ];
+        assert_eq!(thumbnail_url(&images).as_deref(), Some("300"));
+        let frame = rspotify::model::Image {
+            url: "frame".to_string(),
+            width: Some(320),
+            height: Some(180),
+        };
+        assert_eq!(
+            thumbnail_url(&[frame, image("640", Some(640))]).as_deref(),
+            Some("640")
+        );
+        assert_eq!(
+            thumbnail_url(&[image("unsized", None)]).as_deref(),
+            Some("unsized")
+        );
+        assert_eq!(thumbnail_url(&[]), None);
     }
 }
