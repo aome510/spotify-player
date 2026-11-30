@@ -72,12 +72,19 @@ pub fn get_track_cover_url(
 ) -> Option<String> {
     let url = get_track_album_image_url(track)?;
     Some(
-        data.caches
-            .cover_urls
-            .get(url)
+        cover_urls_key(track)
+            .and_then(|key| data.caches.cover_urls.get(&key))
             .cloned()
             .unwrap_or_else(|| url.to_owned()),
     )
+}
+
+/// Returns the key of `track` in `caches.cover_urls`. Album images are shared by every
+/// track on the album, but the replacement cover is found per track, so the key is the
+/// track's id rather than the frame's URL.
+pub fn cover_urls_key(track: &rspotify::model::FullTrack) -> Option<String> {
+    use rspotify::prelude::Id;
+    track.id.as_ref().map(|id| id.id().to_owned())
 }
 
 /// Whether the replacement cover for a music-video-only `track` is still being looked up.
@@ -90,8 +97,7 @@ pub fn is_cover_lookup_pending(
         .app_config
         .disable_music_video_covers
         && is_music_video_only(&track.album.images)
-        && get_track_album_image_url(track)
-            .is_some_and(|url| !data.caches.cover_urls.contains_key(url))
+        && cover_urls_key(track).is_some_and(|key| !data.caches.cover_urls.contains_key(&key))
 }
 
 /// Returns the id of a Spotify image from its URL (`https://i.scdn.co/image/<id>`).

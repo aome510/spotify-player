@@ -1780,8 +1780,11 @@ impl AppClient {
             if configs.app_config.disable_music_video_covers
                 && crate::utils::is_music_video_only(&track.album.images)
             {
-                if let Some(orig) = crate::utils::get_track_album_image_url(track) {
-                    if !state.data.read().caches.cover_urls.contains_key(orig) {
+                if let (Some(key), Some(orig)) = (
+                    crate::utils::cover_urls_key(track),
+                    crate::utils::get_track_album_image_url(track),
+                ) {
+                    if !state.data.read().caches.cover_urls.contains_key(&key) {
                         let alt = self.find_cover_url(track).await.unwrap_or_else(|err| {
                             tracing::warn!("Failed to find an album cover: {err:#}");
                             None
@@ -1791,7 +1794,7 @@ impl AppClient {
                             .write()
                             .caches
                             .cover_urls
-                            .insert(orig.to_owned(), alt.unwrap_or_else(|| orig.to_owned()));
+                            .insert(key, alt.unwrap_or_else(|| orig.to_owned()));
                     }
                 }
             }

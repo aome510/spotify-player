@@ -58,7 +58,7 @@ pub struct MemoryCaches {
     pub search: ttl_cache::TtlCache<String, SearchCacheEntry>,
     pub lyrics: ttl_cache::TtlCache<String, Option<Lyrics>>,
     pub genres: ttl_cache::TtlCache<String, Vec<String>>,
-    /// music video frame URL -> URL of the cover to show instead (see
+    /// track id -> URL of the cover to show instead of its music video frame (see
     /// `disable_music_video_covers`). Not a TTL cache, so a cover doesn't revert to the
     /// frame while the same track keeps playing; it only holds music-video-only tracks.
     pub cover_urls: std::collections::HashMap<String, String>,
