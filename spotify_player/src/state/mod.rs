@@ -87,12 +87,11 @@ impl State {
         self.is_streaming_enabled() && config::get_config().app_config.custom_queue
     }
 
-    /// Returns `true` when the local librespot player is actively streaming
-    /// audio (i.e. a `Playing` event has been received and no `Paused` / `stop`
-    /// has occurred since).  Used by the UI to decide whether to allocate and
-    /// render the audio-visualization area.
+    /// Returns `true` while there is audio to visualize, either from the
+    /// integrated player or from a captured application.  Used by the UI to
+    /// decide whether to allocate and render the audio-visualization area.
     #[cfg(feature = "streaming")]
-    pub fn is_local_streaming_active(&self) -> bool {
+    pub fn is_visualization_active(&self) -> bool {
         self.vis_bands.as_ref().is_some_and(|b| b.lock().is_active)
     }
 }

@@ -120,6 +120,11 @@ pub struct AppConfig {
     #[cfg(feature = "streaming")]
     pub enable_audio_visualization: bool,
 
+    /// Process name of an application whose audio output feeds the visualization
+    /// while streaming is disabled (Linux with `PipeWire`).
+    #[cfg(feature = "streaming")]
+    pub audio_visualization_capture_app: Option<String>,
+
     #[cfg(feature = "notify")]
     pub enable_notify: bool,
 
@@ -387,6 +392,9 @@ impl Default for AppConfig {
 
             #[cfg(feature = "streaming")]
             enable_audio_visualization: false,
+
+            #[cfg(feature = "streaming")]
+            audio_visualization_capture_app: None,
 
             #[cfg(feature = "notify")]
             enable_notify: true,
