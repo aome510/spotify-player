@@ -54,6 +54,7 @@ spotify_player -o device.volume=80 -o theme=dracula
 | `enable_media_control`            | Enable media control support (requires `media-control` feature).                                    | `true` (Linux), `false` (macOS/Windows)                                |
 | `enable_streaming`                | Enable streaming (`Always`, `Never`, or `DaemonOnly`).                                              | `Always`                                                               |
 | `enable_audio_visualization`      | Show a real-time frequency bar chart in the playback window (requires `streaming` feature).         | `false`                                                                |
+| `audio_visualization_capture_app` | Process name of an app whose audio feeds the visualization (see notes).                             | `None`                                                                 |
 | `enable_notify`                   | Enable notifications (requires `notify` feature).                                                   | `true`                                                                 |
 | `enable_cover_image_cache`        | Cache album cover images.                                                                           | `true`                                                                 |
 | `notify_streaming_only`           | Send notifications only when streaming is active (requires `streaming` and `notify` features).      | `false`                                                                |
@@ -85,6 +86,7 @@ spotify_player -o device.volume=80 -o theme=dracula
 - `ap_port` and `proxy` are passed to Librespot for session configuration. Librespot uses its defaults if unset.
 - Setting a positive `app_refresh_duration_in_ms` increases API usage and may trigger rate limits. By default, `playback_refresh_duration_in_ms=0` refreshes playback only on events or commands.
 - `enable_streaming` accepts `Always`, `Never`, or `DaemonOnly`. For backward compatibility, `true`/`false` are also accepted.
+- `audio_visualization_capture_app` lets the visualization follow another Spotify Connect player (e.g. `"soloist"` or `"spotifyd"`) running on the same machine. It is matched against PipeWire's `application.process.binary`, needs `pw-dump` and `pw-record` on `PATH` (Linux with PipeWire only), and takes effect only when `enable_audio_visualization = true` and streaming is disabled. Only that app's output is recorded.
 - `border_type`, `progress_bar_type`, and `progress_bar_position` accept only the values listed in the table above.
 - `explicit_icon` can be set to any Unicode character or an empty string to disable explicit markers.
 - `cover_img_length = 0` (the default) auto-derives the cover's column count from the terminal's cell aspect ratio. Set a non-zero `cover_img_length` to size the box manually.
