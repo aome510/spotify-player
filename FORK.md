@@ -49,7 +49,8 @@ Playback is handed to a separate Spotify Connect player, **Soloist**, which isn'
 ```
 
 This had one side effect: the audio visualization stopped working, because upstream only visualizes audio that the built-in player plays itself.
-That is the **only reason the fork changes code**: it lets the visualizer read Soloist's output instead. See [Code changes](#code-changes).
+That is the **main reason the fork changes code**: it lets the visualizer read Soloist's output instead.
+The fork also fixes a track-change bug that shows up when playing on another device. See [Code changes](#code-changes).
 
 ## Setup
 
@@ -140,6 +141,21 @@ Requirements: Linux with PipeWire, and `pw-dump` and `pw-record` on `PATH` (Ubun
 | `README.md`, `docs/config.md`, `FORK.md`                               | Document the fork and the new option.                                                                                                                        |
 
 Verified with the same checks CI runs: `cargo fmt`, `cargo test` and `cargo clippy -D warnings`, with and without features.
+
+### Fixed: playback stuck on a finished track
+
+With playback on another device (Soloist) and `playback_refresh_duration_in_ms = 0`, the app only learns about a track change from one Web API request,
+sent when its estimated progress reaches the end of the track.
+Spotify often still reports the finished track at that moment, and the request was never repeated.
+The playback window then stayed on the old track at full progress (for example `4:53/4:53`) while the next song played.
+
+Now the request is repeated every second until Spotify reports a different track or playback stops.
+
+| File                                    | Change                                                                    |
+| --------------------------------------- | ------------------------------------------------------------------------- |
+| `spotify_player/src/client/handlers.rs` | Re-fetch the playback every second while the current track is at its end. |
+
+This is upstream code, so the fix would also suit an upstream PR.
 
 ## Known limitations
 
