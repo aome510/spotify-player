@@ -1443,18 +1443,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "enum_dispatch"
-version = "0.3.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd"
-dependencies = [
- "once_cell",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "equator"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5170,15 +5158,14 @@ checksum = "45373be0355f53d1ca1065b9585be9924c7090c4bdc327ebf5a7924feeea6325"
 [[package]]
 name = "rspotify-model"
 version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84b95fb66a9915464f94c7ce94af7f7b429708583bfd6b612f165f335364a8c5"
+source = "git+https://github.com/ramsayleung/rspotify?rev=0f032c30df50b6092ce531fc08cf3b81da7b07dd#0f032c30df50b6092ce531fc08cf3b81da7b07dd"
 dependencies = [
  "chrono",
- "enum_dispatch",
  "serde",
  "serde_json",
  "strum 0.27.2",
  "thiserror 2.0.20",
+ "whichever",
 ]
 
 [[package]]
@@ -7104,6 +7091,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bae2f2b2b816647a1cab1acc91f5bd20812d53cb344382635ec2181940c8034f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "whichever"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b181de1dbba462c73a42d6bd9b0e4b6f32dc282c37c2df401f9b8529c1a040e"
+dependencies = [
+ "whichever-macros",
+]
+
+[[package]]
+name = "whichever-macros"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "584f1446c0719eeb8df3f88c2d7ef38d6518afd22b24770000fab2c70f0abc4a"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
 ]
 
 [[package]]

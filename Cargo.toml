@@ -22,3 +22,9 @@ cast_precision_loss = { level = "allow", priority = 20 }
 missing_errors_doc = { level = "allow", priority = 20 }
 similar_names = { level = "allow", priority = 20 }
 too_many_lines = { level = "allow", priority = 20 }
+
+# Pick up ramsayleung/rspotify#586 until an rspotify release includes it. Spotify no
+# longer always sends the deprecated episode `language` field, and without the fix any
+# search that returns an episode fails to deserialize.
+[patch.crates-io]
+rspotify-model = { git = "https://github.com/ramsayleung/rspotify", rev = "0f032c30df50b6092ce531fc08cf3b81da7b07dd" }
