@@ -52,6 +52,7 @@ spotify_player -o device.volume=80 -o theme=dracula
 | `api_rate_limit_retries`          | Number of times to retry an ncspot GET request after Spotify returns `429 Too Many Requests`.       | `2`                                                                    |
 | `page_size_in_rows`               | Number of rows per page for navigation.                                                             | `20`                                                                   |
 | `enable_media_control`            | Enable media control support (requires `media-control` feature).                                    | `true` (Linux), `false` (macOS/Windows)                                |
+| `media_control_local_only`        | Update OS Now Playing state only when playback is active on this device (requires `media-control`). | `false`                                                                |
 | `enable_streaming`                | Enable streaming (`Always`, `Never`, or `DaemonOnly`).                                              | `Always`                                                               |
 | `enable_audio_visualization`      | Show a real-time frequency bar chart in the playback window (requires `streaming` feature).         | `false`                                                                |
 | `enable_notify`                   | Enable notifications (requires `notify` feature).                                                   | `true`                                                                 |
@@ -92,6 +93,8 @@ spotify_player -o device.volume=80 -o theme=dracula
 #### Media control
 
 Media control (`enable_media_control`) is enabled by default on Linux but disabled on macOS and Windows. On these platforms, the OS requires an open window to receive media events, which may cause the terminal to lose focus on startup.
+
+Setting `media_control_local_only = true` limits Now Playing updates to playback running on this device (`device.name`) and initializes media controls in a paused state so remote playback (such as Spotify on a phone) does not trigger OS playback handoff such as macOS AirPods automatic switching.
 
 ### Player event hook command
 

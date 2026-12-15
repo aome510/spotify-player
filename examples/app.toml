@@ -15,6 +15,7 @@ playback_refresh_duration_in_ms = 0
 api_rate_limit_retries = 2
 page_size_in_rows = 20
 enable_media_control = false
+media_control_local_only = false
 enable_streaming = "Always"
 enable_notify = true
 enable_cover_image_cache = true
