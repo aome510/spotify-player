@@ -112,6 +112,7 @@ pub fn init_playback_subcommand() -> Command {
                 .arg(
                     Arg::new("percent")
                         .value_parser(value_parser!(i8).range(-100..=100))
+                        .allow_negative_numbers(true)
                         .required(true),
                 )
                 .arg(
@@ -127,6 +128,7 @@ pub fn init_playback_subcommand() -> Command {
                 .arg(
                     Arg::new("position_offset_ms")
                         .value_parser(value_parser!(i64))
+                        .allow_negative_numbers(true)
                         .required(true),
                 ),
         )
@@ -250,4 +252,25 @@ pub fn init_lyrics_command() -> Command {
         ),
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::init_playback_subcommand;
+
+    #[test]
+    fn playback_accepts_negative_offsets() {
+        let matches = init_playback_subcommand()
+            .try_get_matches_from(["playback", "seek", "-5000"])
+            .unwrap();
+        let (_, args) = matches.subcommand().unwrap();
+        assert_eq!(args.get_one::<i64>("position_offset_ms"), Some(&-5000));
+
+        let matches = init_playback_subcommand()
+            .try_get_matches_from(["playback", "volume", "--offset", "-10"])
+            .unwrap();
+        let (_, args) = matches.subcommand().unwrap();
+        assert_eq!(args.get_one::<i8>("percent"), Some(&-10));
+        assert!(args.get_flag("offset"));
+    }
 }
