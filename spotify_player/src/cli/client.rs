@@ -433,7 +433,7 @@ async fn handle_playback_request(
                 .volume
                 .context("playback has no volume!")?;
             let percent = if is_offset {
-                std::cmp::max(0, (volume as i8) + percent)
+                (i64::from(volume) + i64::from(percent)).clamp(0, 100) as i8
             } else {
                 percent
             };
@@ -449,9 +449,10 @@ async fn handle_playback_request(
                 .context("no active playback found!")?
                 .progress
                 .context("playback has no progress!")?;
-            PlayerRequest::SeekTrack(
+            PlayerRequest::SeekTrack(std::cmp::max(
+                chrono::Duration::zero(),
                 progress + chrono::Duration::try_milliseconds(position_offset_ms).unwrap(),
-            )
+            ))
         }
     };
 
