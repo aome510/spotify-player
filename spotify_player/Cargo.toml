@@ -24,7 +24,7 @@ chrono = "0.4.45"
 chrono-humanize = "0.2.3"
 reqwest = { version = "0.12.28", default-features = false, features = ["charset", "http2", "system-proxy", "json", "blocking"] }
 reqwest-middleware = "0.4.2"
-rspotify = {version = "0.16.1", features = ["cli", "reqwest-middleware"] }
+rspotify = { package = "spotify-player-rspotify", version = "0.16.2", features = ["cli", "reqwest-middleware"] }
 http = "1.5.0"
 base64 = "0.23.1"
 sha2 = "0.11.0"

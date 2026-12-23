@@ -1443,18 +1443,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "enum_dispatch"
-version = "0.3.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd"
-dependencies = [
- "once_cell",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "equator"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5121,32 +5109,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rspotify"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f906f59b800945449fbcb8ae4e3bcc971e3350e116a560e7aafd5cfadc605a56"
-dependencies = [
- "async-stream",
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "futures",
- "getrandom 0.3.4",
- "getrandom 0.4.3",
- "log",
- "maybe-async",
- "rspotify-http",
- "rspotify-macros",
- "rspotify-model",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.20",
- "url",
- "webbrowser",
-]
-
-[[package]]
 name = "rspotify-http"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5166,20 +5128,6 @@ name = "rspotify-macros"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45373be0355f53d1ca1065b9585be9924c7090c4bdc327ebf5a7924feeea6325"
-
-[[package]]
-name = "rspotify-model"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84b95fb66a9915464f94c7ce94af7f7b429708583bfd6b612f165f335364a8c5"
-dependencies = [
- "chrono",
- "enum_dispatch",
- "serde",
- "serde_json",
- "strum 0.27.2",
- "thiserror 2.0.20",
-]
 
 [[package]]
 name = "rustc-demangle"
@@ -5711,6 +5659,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "spotify-player-rspotify"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "911cd35f92b31bf7c83a23be5424399f3f106dad63081e2fc13270fc43d59826"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "getrandom 0.4.3",
+ "log",
+ "maybe-async",
+ "rspotify-http",
+ "rspotify-macros",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "spotify-player-rspotify-model",
+ "thiserror 2.0.20",
+ "url",
+ "webbrowser",
+]
+
+[[package]]
+name = "spotify-player-rspotify-model"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbac2f602b37edea2e89ba709d6a2d64f9c53e4c5bd9887d62bb77e040aca2e0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "strum 0.27.2",
+ "thiserror 2.0.20",
+ "whichever",
+]
+
+[[package]]
 name = "spotify_player"
 version = "0.25.2"
 dependencies = [
@@ -5748,13 +5735,13 @@ dependencies = [
  "regex",
  "reqwest",
  "reqwest-middleware",
- "rspotify",
  "rustfft",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "souvlaki",
+ "spotify-player-rspotify",
  "tokio",
  "toml",
  "tracing",
@@ -7104,6 +7091,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bae2f2b2b816647a1cab1acc91f5bd20812d53cb344382635ec2181940c8034f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "whichever"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fbd136280024fcea640248003e253b7710149dd8b1e225df46e17c12be0b50c"
+dependencies = [
+ "whichever-macros",
+]
+
+[[package]]
+name = "whichever-macros"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cddae289e42c5eedab18f8298925019e0a27f51064e076b664cae75bbf680019"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
 ]
 
 [[package]]

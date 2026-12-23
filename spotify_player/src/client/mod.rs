@@ -38,35 +38,6 @@ pub use request::*;
 use serde::Deserialize;
 pub(crate) use spotify::{PkceWebApiClient, WebApiClient};
 
-fn patch_missing_track_external_ids(response: &mut serde_json::Value) {
-    let Some(item) = response.get_mut("item") else {
-        return;
-    };
-    if item.get("type").and_then(serde_json::Value::as_str) != Some("track")
-        || item.get("external_ids").is_some()
-    {
-        return;
-    }
-    if let Some(item) = item.as_object_mut() {
-        item.insert(
-            "external_ids".to_string(),
-            serde_json::Value::Object(serde_json::Map::new()),
-        );
-    }
-}
-
-fn parse_current_playback_response(
-    text: &str,
-) -> Result<Option<rspotify::model::CurrentPlaybackContext>> {
-    if text.is_empty() {
-        return Ok(None);
-    }
-
-    let mut response = serde_json::from_str(text)?;
-    patch_missing_track_external_ids(&mut response);
-    Ok(Some(serde_json::from_value(response)?))
-}
-
 /// The application's Spotify client
 #[derive(Clone)]
 pub struct AppClient {
@@ -1657,9 +1628,15 @@ impl AppClient {
     pub async fn current_playback2(
         &self,
     ) -> Result<Option<rspotify::model::CurrentPlaybackContext>> {
-        let params = Query::from([("additional_types", "track,episode")]);
-        let text = self.api_client.api_get("me/player", &params).await?;
-        parse_current_playback_response(&text)
+        Ok(self
+            .current_playback(
+                None,
+                Some(&[
+                    rspotify::model::AdditionalType::Track,
+                    rspotify::model::AdditionalType::Episode,
+                ]),
+            )
+            .await?)
     }
 
     /// Retrieve the latest playback state
@@ -2046,9 +2023,9 @@ fn move_seed_track_to_front(tracks: &mut Vec<Track>, seed_track: Track) {
 
 #[cfg(test)]
 mod tests {
-    use super::{move_seed_track_to_front, parse_current_playback_response};
+    use super::move_seed_track_to_front;
     use crate::state::Track;
-    use rspotify::model::{PlayableItem, TrackId};
+    use rspotify::model::{CurrentPlaybackContext, PlayableItem, TrackId};
 
     fn sample_track(id: &'static str, name: &str) -> Track {
         Track {
@@ -2090,7 +2067,7 @@ mod tests {
     }
 
     #[test]
-    fn patches_missing_external_ids_in_playback_track() {
+    fn deserializes_playback_track_without_external_ids() {
         let response = serde_json::json!({
             "device": {
                 "id": null,
@@ -2134,9 +2111,7 @@ mod tests {
             "actions": { "disallows": {} }
         });
 
-        let playback = parse_current_playback_response(&response.to_string())
-            .unwrap()
-            .unwrap();
+        let playback: CurrentPlaybackContext = serde_json::from_value(response).unwrap();
 
         assert!(matches!(playback.item, Some(PlayableItem::Track(_))));
     }
