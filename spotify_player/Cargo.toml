@@ -15,6 +15,7 @@ clap = { version = "4.6.6", features = ["derive", "string"] }
 config_parser2 = "0.1.7"
 crossterm = "0.29.0"
 dirs-next = "2.0.0"
+# Fork of librespot: https://github.com/aome510/librespot/tree/spotify-player
 librespot-connect = { package = "spotify-player-librespot-connect", version = "0.8.1", optional = true }
 librespot-core = { package = "spotify-player-librespot-core", version = "0.8.1" }
 librespot-playback = { package = "spotify-player-librespot-playback", version = "0.8.1", optional = true, default-features = false, features = ["native-tls"] }
