@@ -59,7 +59,7 @@ pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
                 }
             }
 
-            if let Err(err) = terminal.draw(|frame| {
+            if let Err(err) = draw_synchronized(&mut terminal, |frame| {
                 // set the background and foreground colors for the application
                 let rect = frame.area();
                 let block = Block::default().style(ui.theme.app());
@@ -73,6 +73,27 @@ pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
 
         std::thread::sleep(ui_refresh_duration);
     }
+}
+
+fn draw_synchronized<W, F>(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<W>>,
+    render: F,
+) -> std::io::Result<()>
+where
+    W: std::io::Write,
+    F: FnOnce(&mut Frame),
+{
+    crossterm::execute!(
+        terminal.backend_mut(),
+        crossterm::terminal::BeginSynchronizedUpdate
+    )?;
+    let draw_res = terminal.draw(render).map(|_| ());
+    let end_res = crossterm::execute!(
+        terminal.backend_mut(),
+        crossterm::terminal::EndSynchronizedUpdate
+    );
+    draw_res?;
+    end_res
 }
 
 pub fn init_terminal() -> Result<Terminal> {
@@ -201,5 +222,41 @@ impl Orientation {
             Self::Vertical => Layout::vertical(constraints),
             Self::Horizontal => Layout::horizontal(constraints),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::CrosstermBackend, TerminalOptions, Viewport};
+
+    #[test]
+    fn draw_synchronized_wraps_frame_in_dec_2026_markers() {
+        let mut buf = Vec::<u8>::new();
+        {
+            let backend = CrosstermBackend::new(&mut buf);
+            let mut terminal = ratatui::Terminal::with_options(
+                backend,
+                TerminalOptions {
+                    viewport: Viewport::Fixed(Rect::new(0, 0, 20, 4)),
+                },
+            )
+            .expect("create terminal");
+
+            draw_synchronized(&mut terminal, |frame| {
+                frame.render_widget(Paragraph::new("hello"), frame.area());
+            })
+            .expect("draw synchronized frame");
+        }
+
+        let output = String::from_utf8(buf).expect("utf8 output");
+        let begin_idx = output
+            .find("\x1b[?2026h")
+            .expect("BeginSynchronizedUpdate marker");
+        let content_idx = output.find("hello").expect("rendered widget content");
+        let end_idx = output
+            .find("\x1b[?2026l")
+            .expect("EndSynchronizedUpdate marker");
+        assert!(begin_idx < content_idx && content_idx < end_idx);
     }
 }
