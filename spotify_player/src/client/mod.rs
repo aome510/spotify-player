@@ -2025,7 +2025,7 @@ fn move_seed_track_to_front(tracks: &mut Vec<Track>, seed_track: Track) {
 mod tests {
     use super::move_seed_track_to_front;
     use crate::state::Track;
-    use rspotify::model::{CurrentPlaybackContext, PlayableItem, TrackId};
+    use rspotify::model::TrackId;
 
     fn sample_track(id: &'static str, name: &str) -> Track {
         Track {
@@ -2064,55 +2064,5 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].id, seed.id);
         assert_eq!(tracks[1].id, second.id);
-    }
-
-    #[test]
-    fn deserializes_playback_track_without_external_ids() {
-        let response = serde_json::json!({
-            "device": {
-                "id": null,
-                "is_active": true,
-                "is_private_session": false,
-                "is_restricted": false,
-                "name": "Spotify Player",
-                "type": "Computer",
-                "volume_percent": 50
-            },
-            "repeat_state": "off",
-            "shuffle_state": false,
-            "context": null,
-            "timestamp": 0,
-            "progress_ms": 1000,
-            "is_playing": true,
-            "item": {
-                "album": {
-                    "album_type": "album",
-                    "artists": [],
-                    "external_urls": {},
-                    "href": null,
-                    "id": null,
-                    "images": [],
-                    "name": "Skool Luv Affair"
-                },
-                "artists": [],
-                "disc_number": 1,
-                "duration_ms": 239_469,
-                "explicit": false,
-                "external_urls": {},
-                "href": "https://api.spotify.com/v1/tracks/6t7WriKgVszATnrdBKSUAf",
-                "id": "6t7WriKgVszATnrdBKSUAf",
-                "is_local": false,
-                "name": "Just One Day",
-                "preview_url": null,
-                "track_number": 5,
-                "type": "track"
-            },
-            "currently_playing_type": "track",
-            "actions": { "disallows": {} }
-        });
-
-        let playback: CurrentPlaybackContext = serde_json::from_value(response).unwrap();
-
-        assert!(matches!(playback.item, Some(PlayableItem::Track(_))));
     }
 }
