@@ -114,6 +114,8 @@ pub struct AppConfig {
 
     #[cfg(feature = "media-control")]
     pub enable_media_control: bool,
+    #[cfg(feature = "media-control")]
+    pub media_control_local_only: bool,
 
     pub enable_streaming: StreamingType,
 
@@ -382,6 +384,8 @@ impl Default for AppConfig {
             #[cfg(feature = "media-control")]
             #[cfg(all(unix, not(target_os = "macos")))]
             enable_media_control: true,
+            #[cfg(feature = "media-control")]
+            media_control_local_only: false,
 
             enable_streaming: StreamingType::Always,
 
