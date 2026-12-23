@@ -5749,7 +5749,6 @@ dependencies = [
  "tracing-subscriber",
  "ttl_cache",
  "unicode-bidi",
- "vergen",
  "which 8.0.6",
  "windows 0.58.0",
  "winit",

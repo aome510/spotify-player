@@ -67,8 +67,6 @@ html-escape = "0.2.15"
 rustls = { version = "0.23.44", default-features = false, features = ["ring"] }
 unicode-bidi = "0.3.18"
 futures = "0.3.34"
-# fix for https://github.com/aome510/spotify-player/issues/914
-vergen = "=9.0.6"
 ratatui-image = { version = "11.0.8", optional = true, default-features = false, features = ["crossterm"] }
 
 [dev-dependencies]
@@ -126,4 +124,4 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-
 workspace = true
 
 [package.metadata.cargo-machete]
-ignored = ["async-trait", "vergen"]
+ignored = ["async-trait"]
