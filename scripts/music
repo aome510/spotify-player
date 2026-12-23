@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Start Soloist (plays the audio) and spotify_player (terminal interface).
+# The last "music" window to close also stops Soloist.
+NAME=terminal-speaker
+LOG="$HOME/.cache/soloist-run.log"
+LOCK="$HOME/.cache/music.lock"
+
+status() { soloist ctl status 2>/dev/null; }
+
+player=""
+
+cleanup() {
+    trap '' HUP INT TERM
+    # spotify_player can stay alive after its pane is closed, so end it here
+    if [ -n "$player" ] && kill "$player" 2>/dev/null; then
+        for _ in $(seq 20); do kill -0 "$player" 2>/dev/null || break; sleep 0.1; done
+        kill -9 "$player" 2>/dev/null
+    fi
+    flock -u 9
+    # An exclusive lock only succeeds if no other "music" window holds the lock.
+    if flock -xn 9; then
+        pid=$(status | sed -n 's/^soloist: running (pid \([0-9]*\)).*/\1/p')
+        if [ -n "$pid" ] && kill "$pid" 2>/dev/null; then
+            for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        fi
+    fi
+}
+
+# Every open window holds a shared lock. Children get 9>&- so they don't keep it.
+exec 9>"$LOCK"
+flock -s 9
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+
+if ! status | grep -q '^soloist: running'; then
+    # setsid keeps Ctrl+C in the terminal from reaching Soloist directly
+    setsid soloist --device-name "$NAME" --initial-volume 70 --ws 127.0.0.1:0 >"$LOG" 2>&1 9>&- &
+fi
+
+echo "Starting player..."
+ready=""
+for _ in $(seq 30); do
+    if status | grep -q 'logged in: yes'; then ready=1; break; fi
+    sleep 0.5
+done
+if [ -z "$ready" ]; then
+    echo "Soloist did not log in. See $LOG"
+    exit 1
+fi
+soloist ctl activate >/dev/null 2>&1
+
+# Run it in the background and wait, so the traps above can fire right away.
+exec 3<&0
+spotify_player "$@" <&3 9>&- &
+player=$!
+wait "$player"
+status_code=$?
+player=""
+exit "$status_code"

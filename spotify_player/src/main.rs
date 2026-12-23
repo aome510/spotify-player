@@ -15,6 +15,8 @@ mod streaming;
 mod token;
 mod ui;
 mod utils;
+#[cfg(feature = "streaming")]
+mod visualization_capture;
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -166,6 +168,9 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
         })?;
 
     if !state.is_daemon {
+        #[cfg(feature = "streaming")]
+        visualization_capture::start(state).context("start audio visualization capture")?;
+
         #[cfg(feature = "image")]
         ui::init_image_picker(state).context("initialize image picker")?;
         let terminal = ui::init_terminal().context("initialize terminal")?;
