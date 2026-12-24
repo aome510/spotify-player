@@ -329,6 +329,122 @@ impl AppClient {
         }
     }
 
+    /// Run a player command and keep the application's buffered playback in sync.
+    pub(crate) async fn handle_player_request_with_state(
+        &self,
+        state: &SharedState,
+        request: PlayerRequest,
+        playback: Option<PlaybackMetadata>,
+    ) -> Result<()> {
+        #[cfg(feature = "streaming")]
+        let action = InactiveDeviceAction::from_request(
+            &request,
+            playback.as_ref().is_some_and(|p| p.is_playing),
+        )
+        .filter(|_| state.is_streaming_enabled());
+
+        #[cfg(not(feature = "streaming"))]
+        let target = playback.clone();
+        #[cfg(feature = "streaming")]
+        let target = if let (None, Some(action)) = (&playback, action) {
+            match self.recover_playback(state, action, None).await? {
+                RecoveryOutcome::Transferred => return Ok(()),
+                RecoveryOutcome::Active => {
+                    // Artwork and notification failures must not block playback commands.
+                    let current = self.current_playback2().await?;
+                    if current.is_none() {
+                        self.update_playback_non_blocking(state);
+                    }
+                    current.as_ref().map(PlaybackMetadata::from_playback)
+                }
+                RecoveryOutcome::Unavailable => None,
+            }
+        } else {
+            playback.clone()
+        };
+
+        let explicit_transfer = matches!(request, PlayerRequest::TransferPlayback(..));
+        let err = match self.handle_player_request(request, target).await {
+            Ok(updated) => {
+                state.player.write().buffered_playback = updated;
+                self.update_playback_non_blocking(state);
+                return Ok(());
+            }
+            Err(err) if playback.is_some() && is_not_found_error(&err) => err,
+            Err(err) => return Err(err),
+        };
+
+        // A failed explicit transfer says nothing about the currently buffered device.
+        if !explicit_transfer {
+            let mut player = state.player.write();
+            if player.buffered_playback != playback {
+                return Err(err);
+            }
+            // A refresh otherwise preserves stale flags for the same track and device.
+            player.buffered_playback = None;
+        }
+
+        #[cfg(feature = "streaming")]
+        if let Some(action) = action {
+            if self
+                .recover_playback(state, action, playback.as_ref())
+                .await?
+                == RecoveryOutcome::Transferred
+            {
+                return Ok(());
+            }
+        }
+        self.update_playback_non_blocking(state);
+        Err(err)
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn recover_playback(
+        &self,
+        state: &SharedState,
+        action: InactiveDeviceAction,
+        stale: Option<&PlaybackMetadata>,
+    ) -> Result<RecoveryOutcome> {
+        let Some(id) = self.spotify.session_device_id().await else {
+            return Ok(RecoveryOutcome::Unavailable);
+        };
+        if stale.is_some_and(|p| p.device_id.as_deref() != Some(&id)) {
+            return Ok(RecoveryOutcome::Unavailable);
+        }
+        let devices = match self.available_devices().await {
+            Err(err) if stale.is_some() => {
+                tracing::warn!("Failed to check devices after playback 404: {err:#}");
+                return Ok(RecoveryOutcome::Unavailable);
+            }
+            result => result?,
+        };
+        if devices.iter().any(|d| d.is_active) {
+            return Ok(RecoveryOutcome::Active);
+        }
+        if !devices.iter().any(|d| d.id.as_ref() == Some(&id)) {
+            return Ok(RecoveryOutcome::Unavailable);
+        }
+
+        // Transfer paused for skips so the current track does not play briefly.
+        let play = action == InactiveDeviceAction::Play;
+        if let Err(err) = self.transfer_playback(&id, Some(play)).await {
+            if stale.is_some() {
+                self.update_playback_non_blocking(state);
+            }
+            return Err(err.into());
+        }
+        let result = match action {
+            InactiveDeviceAction::Play => Ok(()),
+            InactiveDeviceAction::Next => self.next_track(Some(&id)).await,
+            InactiveDeviceAction::Previous => self.previous_track(Some(&id)).await,
+        };
+        // The device changed even if the follow-up skip failed.
+        self.update_playback_non_blocking(state);
+        result?;
+        tracing::info!(device_id = %id, ?action, "Recovered playback on inactive integrated device");
+        Ok(RecoveryOutcome::Transferred)
+    }
+
     /// Handle a player request, return a new playback metadata on success
     pub async fn handle_player_request(
         &self,
@@ -482,9 +598,8 @@ impl AppClient {
             }
             ClientRequest::Player(request) => {
                 let playback = state.player.read().buffered_playback.clone();
-                let playback = self.handle_player_request(request, playback).await?;
-                state.player.write().buffered_playback = playback;
-                self.update_playback_non_blocking(state);
+                self.handle_player_request_with_state(state, request, playback)
+                    .await?;
             }
             ClientRequest::GetCurrentPlayback => {
                 self.retrieve_current_playback(state, true).await?;
@@ -2021,11 +2136,83 @@ fn move_seed_track_to_front(tracks: &mut Vec<Track>, seed_track: Track) {
     tracks.insert(0, seed_track);
 }
 
+fn is_not_found_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rspotify::ClientError>(),
+            Some(rspotify::ClientError::Http(http_err))
+                if matches!(
+                    http_err.as_ref(),
+                    rspotify::http::HttpError::StatusCode(resp)
+                        if resp.status() == reqwest::StatusCode::NOT_FOUND
+                )
+        )
+    })
+}
+
+#[cfg(feature = "streaming")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InactiveDeviceAction {
+    Play,
+    Next,
+    Previous,
+}
+
+#[cfg(feature = "streaming")]
+impl InactiveDeviceAction {
+    fn from_request(request: &PlayerRequest, was_playing: bool) -> Option<Self> {
+        match request {
+            // A toggle on playing audio was intended to pause, not resume.
+            PlayerRequest::ResumePause if was_playing => None,
+            PlayerRequest::Resume | PlayerRequest::ResumePause => Some(Self::Play),
+            PlayerRequest::NextTrack => Some(Self::Next),
+            PlayerRequest::PreviousTrack => Some(Self::Previous),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryOutcome {
+    Transferred,
+    Active,
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::move_seed_track_to_front;
+    use super::{
+        is_not_found_error, move_seed_track_to_front, spotify::tests::client, WebApiClient,
+    };
+    #[cfg(feature = "streaming")]
+    use super::{AppClient, InactiveDeviceAction, PlayerRequest, RecoveryOutcome, SharedState};
     use crate::state::Track;
-    use rspotify::model::TrackId;
+    use rspotify::{clients::OAuthClient, model::TrackId};
+    #[cfg(feature = "streaming")]
+    use wiremock::matchers::{body_json, query_param};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[cfg(feature = "streaming")]
+    fn sample_device(id: Option<&str>, is_active: bool) -> rspotify::model::Device {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "is_active": is_active,
+            "is_private_session": false,
+            "is_restricted": false,
+            "name": "spotify-player",
+            "type": "Computer",
+            "volume_percent": 50
+        }))
+        .unwrap()
+    }
+
+    async fn mock_api_client(server: &MockServer) -> WebApiClient {
+        WebApiClient::new(client(server, false).await, None)
+    }
 
     fn sample_track(id: &'static str, name: &str) -> Track {
         Track {
@@ -2064,5 +2251,258 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].id, seed.id);
         assert_eq!(tracks[1].id, second.id);
+    }
+
+    #[cfg(feature = "streaming")]
+    #[tokio::test]
+    async fn recovery_requires_a_registered_integrated_device_and_no_active_device() {
+        use RecoveryOutcome::{Active, Unavailable};
+
+        let server = MockServer::start().await;
+        let (client, state, id) = mock_player(&server).await;
+        let local = sample_device(Some(&id), false);
+        let phone = sample_device(Some("phone"), true);
+        for (devices, expected) in [
+            (vec![local, phone], Active),
+            (vec![sample_device(Some(&id), true)], Active),
+            (
+                vec![
+                    sample_device(None, false),
+                    sample_device(Some("other"), false),
+                ],
+                Unavailable,
+            ),
+            (vec![], Unavailable),
+        ] {
+            let _devices = mock_devices(&devices).mount_as_scoped(&server).await;
+            let outcome = client
+                .recover_playback(&state, InactiveDeviceAction::Play, None)
+                .await
+                .unwrap();
+            assert_eq!(outcome, expected);
+        }
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn inactive_device_action_matches_playback_commands() {
+        use InactiveDeviceAction::{Next, Play, Previous};
+        use PlayerRequest::{
+            NextTrack, Pause, PreviousTrack, Repeat, Resume, ResumePause, SeekTrack, Shuffle,
+            ToggleMute, Volume,
+        };
+
+        for (request, was_playing, expected) in [
+            (Resume, false, Some(Play)),
+            (ResumePause, false, Some(Play)),
+            (ResumePause, true, None),
+            (NextTrack, true, Some(Next)),
+            (PreviousTrack, false, Some(Previous)),
+            (Pause, true, None),
+            (Repeat, false, None),
+            (Shuffle, false, None),
+            (Volume(50), false, None),
+            (ToggleMute, false, None),
+            (SeekTrack(chrono::Duration::seconds(10)), false, None),
+        ] {
+            assert_eq!(
+                InactiveDeviceAction::from_request(&request, was_playing),
+                expected,
+                "{request:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn mock_player(server: &MockServer) -> (AppClient, SharedState, String) {
+        use crate::{config, state::State};
+        use std::sync::Arc;
+
+        config::init_test_config();
+        let state = Arc::new(State::new(false, Arc::default()));
+        let client = AppClient {
+            http: reqwest::Client::new(),
+            spotify: Arc::new(super::spotify::Spotify::new()),
+            auth_config: super::AuthConfig::default(),
+            api_client: mock_api_client(server).await,
+            stream_conn: Arc::default(),
+        };
+        let session = client.auth_config.session();
+        let device_id = session.device_id().to_string();
+        client.spotify.set_session(session).await;
+        (client, state, device_id)
+    }
+
+    #[cfg(feature = "streaming")]
+    fn mock_devices(devices: &[rspotify::model::Device]) -> Mock {
+        Mock::given(method("GET"))
+            .and(path("/v1/me/player/devices"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"devices": devices})),
+            )
+            .expect(1)
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn inactive_player(server: &MockServer) -> (AppClient, SharedState, String) {
+        let (client, state, device_id) = mock_player(server).await;
+        mock_devices(&[sample_device(Some(&device_id), false)])
+            .mount(server)
+            .await;
+        (client, state, device_id)
+    }
+
+    #[cfg(feature = "streaming")]
+    #[tokio::test]
+    async fn inactive_player_transfers_before_skipping() {
+        for (request, skip) in [
+            (PlayerRequest::Resume, None),
+            (PlayerRequest::ResumePause, None),
+            (PlayerRequest::NextTrack, Some("/v1/me/player/next")),
+            (PlayerRequest::PreviousTrack, Some("/v1/me/player/previous")),
+        ] {
+            let server = MockServer::start().await;
+            let (client, state, id) = inactive_player(&server).await;
+            Mock::given(method("PUT"))
+                .and(path("/v1/me/player"))
+                .and(body_json(
+                    serde_json::json!({"device_ids": [id], "play": skip.is_none()}),
+                ))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            if let Some(skip) = skip {
+                Mock::given(method("POST"))
+                    .and(path(skip))
+                    .and(query_param("device_id", id))
+                    .respond_with(ResponseTemplate::new(204))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+
+            client
+                .handle_player_request_with_state(&state, request, None)
+                .await
+                .unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests[1].url.path(), "/v1/me/player");
+            assert_eq!(requests.get(2).map(|r| r.url.path()), skip);
+        }
+    }
+
+    #[cfg(feature = "streaming")]
+    #[tokio::test]
+    async fn failed_skip_refreshes_playback_only_after_transfer() {
+        for (status, transferred) in [(204, true), (500, false)] {
+            let server = MockServer::start().await;
+            let (client, state, _) = inactive_player(&server).await;
+            Mock::given(method("PUT"))
+                .and(path("/v1/me/player"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/me/player/next"))
+                .respond_with(ResponseTemplate::new(403))
+                .expect(u64::from(transferred))
+                .mount(&server)
+                .await;
+            let refresh = Mock::given(method("GET"))
+                .and(path("/v1/me/player"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(u64::from(transferred))
+                .mount_as_scoped(&server)
+                .await;
+            let err = client
+                .handle_player_request_with_state(&state, PlayerRequest::NextTrack, None)
+                .await
+                .unwrap_err();
+            assert!(err.is::<rspotify::ClientError>());
+            if transferred {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    refresh.wait_until_satisfied(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    #[cfg(feature = "streaming")]
+    #[tokio::test]
+    async fn player_404_invalidates_only_the_failed_playback_even_if_recovery_fails() {
+        let server = MockServer::start().await;
+        let (client, state, device_id) = inactive_player(&server).await;
+        let playback = super::PlaybackMetadata {
+            device_id: Some(device_id),
+            device_name: "spotify-player".into(),
+            is_playing: true,
+            volume: Some(50),
+            repeat_state: rspotify::model::RepeatState::Off,
+            shuffle_state: false,
+            mute_state: None,
+        };
+
+        Mock::given(method("POST"))
+            .and(path("/v1/me/player/next"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        state.player.write().buffered_playback = Some(playback.clone());
+        client
+            .handle_player_request_with_state(
+                &state,
+                PlayerRequest::NextTrack,
+                Some(playback.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(state.player.read().buffered_playback.is_none());
+
+        // A different request refreshed the buffer while the failed request was in flight.
+        let mut newer = playback.clone();
+        newer.is_playing = false;
+        state.player.write().buffered_playback = Some(newer.clone());
+        let err = client
+            .handle_player_request_with_state(&state, PlayerRequest::NextTrack, Some(playback))
+            .await
+            .unwrap_err();
+        assert!(is_not_found_error(&err));
+        assert_eq!(state.player.read().buffered_playback, Some(newer));
+    }
+
+    #[tokio::test]
+    async fn is_not_found_error_matches_only_404_responses() {
+        for (status, expected) in [(404, true), (403, false), (500, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/me/player/next"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = mock_api_client(&server).await;
+            let err: anyhow::Error = client
+                .next_track(Some("integrated-id"))
+                .await
+                .unwrap_err()
+                .into();
+            assert_eq!(is_not_found_error(&err), expected, "status {status}");
+        }
+
+        assert!(!is_not_found_error(&anyhow::anyhow!("no playback found")));
     }
 }
