@@ -384,7 +384,7 @@ impl OAuthClient for WebApiClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::WebApiClient;
     use crate::client::middleware::SpotifyApiMiddleware;
     use rspotify::{
@@ -442,7 +442,10 @@ mod tests {
         client
     }
 
-    async fn client(server: &MockServer, with_middleware: bool) -> AuthCodePkceSpotify {
+    pub(in crate::client) async fn client(
+        server: &MockServer,
+        with_middleware: bool,
+    ) -> AuthCodePkceSpotify {
         client_with_token(server, with_middleware, "access-token").await
     }
 

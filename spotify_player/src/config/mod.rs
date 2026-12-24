@@ -548,6 +548,16 @@ pub fn set_config(configs: Configs) {
         .expect("configs should be initialized only once");
 }
 
+#[cfg(all(test, feature = "streaming"))]
+pub fn init_test_config() {
+    CONFIGS.get_or_init(|| Configs {
+        app_config: AppConfig::default(),
+        keymap_config: KeymapConfig::default(),
+        theme_config: ThemeConfig::default(),
+        cache_folder: std::env::temp_dir().join(format!("spotify-player-{}", std::process::id())),
+    });
+}
+
 // Apply a CLI config override to the application config.
 // Serializes the config to TOML, navigates to the key via dot-notation,
 // overrides the value, and deserializes back into AppConfig.
