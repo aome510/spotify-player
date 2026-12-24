@@ -736,7 +736,8 @@ pub fn render_lyrics_page(
         let half_height = (chunks[1].height / 2) as usize;
         scroll_offset = last_played_line_id.saturating_sub(half_height);
     }
-    scroll_offset = scroll_offset.min(lines.len().saturating_sub(1));
+    let max_scroll_offset = lines.len().saturating_sub(chunks[1].height as usize);
+    scroll_offset = scroll_offset.min(max_scroll_offset);
 
     let paragraph = Paragraph::new(lines).scroll((scroll_offset as u16, 0));
     frame.render_widget(paragraph, chunks[1]);
