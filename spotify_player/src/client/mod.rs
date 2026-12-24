@@ -345,15 +345,21 @@ impl AppClient {
                     match classify_inactive_device(&devices, &device_id) {
                         InactiveDeviceLookup::IntegratedDevice => {
                             return self
-                                .recover_on_inactive_integrated_device(state, action, &device_id)
+                                .recover_on_inactive_integrated_device(
+                                    state, action, &device_id, false,
+                                )
                                 .await;
                         }
                         InactiveDeviceLookup::ActiveDevicePresent => {
                             // A device is already active even though `buffered_playback` is `None`
                             // (e.g. right after a transfer, or another device started playing while
-                            // periodic refresh is disabled). Refresh once and execute against it.
-                            self.retrieve_current_playback(state, true).await?;
-                            let refreshed = state.player.read().buffered_playback.clone();
+                            // periodic refresh is disabled). Fetch only playback metadata here so
+                            // artwork/notification failures cannot block the command.
+                            let refreshed = self
+                                .current_playback2()
+                                .await?
+                                .as_ref()
+                                .map(PlaybackMetadata::from_playback);
                             if refreshed.is_some() {
                                 return self.handle_player_request(request, refreshed).await;
                             }
@@ -392,6 +398,7 @@ impl AppClient {
                                             state,
                                             action,
                                             &stale_device_id,
+                                            true,
                                         )
                                         .await;
                                 }
@@ -421,6 +428,7 @@ impl AppClient {
         state: &SharedState,
         action: InactiveDeviceAction,
         device_id: &str,
+        refresh_on_err: bool,
     ) -> Result<Option<PlaybackMetadata>> {
         match execute_inactive_device_action(&self.api_client, action, device_id).await {
             Ok(()) => {
@@ -434,8 +442,10 @@ impl AppClient {
             Err(InactiveDeviceError { transferred, err }) => {
                 if transferred {
                     // The transfer activated the integrated device even though the follow-up
-                    // skip failed; clear stale state and refresh so playback catches up.
+                    // skip failed; clear stale state so playback catches up.
                     state.player.write().buffered_playback = None;
+                }
+                if transferred || refresh_on_err {
                     self.update_playback_non_blocking(state);
                 }
                 Err(err)

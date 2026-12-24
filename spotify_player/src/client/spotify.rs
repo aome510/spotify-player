@@ -263,9 +263,17 @@ impl WebApiClient {
             .any(|endpoint| url.starts_with(endpoint))
     }
 
-    fn fallback_status(error: &ClientError) -> Option<reqwest::StatusCode> {
+    fn fallback_status(url: &str, error: &ClientError) -> Option<reqwest::StatusCode> {
         match error {
             ClientError::Http(error) => match error.as_ref() {
+                // A 404 from a player endpoint means no active device or the target device is
+                // gone; retrying with ncspot cannot fix that and could mask the 404 with a 429.
+                HttpError::StatusCode(response)
+                    if response.status() == reqwest::StatusCode::NOT_FOUND
+                        && url.starts_with("me/player") =>
+                {
+                    None
+                }
                 HttpError::StatusCode(response) if response.status().is_client_error() => {
                     Some(response.status())
                 }
@@ -313,7 +321,7 @@ impl BaseClient for WebApiClient {
         }
 
         match self.primary.api_get(url, payload).await {
-            Err(error) => match (Self::fallback_status(&error), &self.fallback) {
+            Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("GET", url, status);
                     fallback.api_get(url, payload).await
@@ -326,7 +334,7 @@ impl BaseClient for WebApiClient {
 
     async fn api_post(&self, url: &str, payload: &Value) -> ClientResult<String> {
         match self.primary.api_post(url, payload).await {
-            Err(error) => match (Self::fallback_status(&error), &self.fallback) {
+            Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("POST", url, status);
                     fallback.api_post(url, payload).await
@@ -339,7 +347,7 @@ impl BaseClient for WebApiClient {
 
     async fn api_put(&self, url: &str, payload: &Value) -> ClientResult<String> {
         match self.primary.api_put(url, payload).await {
-            Err(error) => match (Self::fallback_status(&error), &self.fallback) {
+            Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("PUT", url, status);
                     fallback.api_put(url, payload).await
@@ -352,7 +360,7 @@ impl BaseClient for WebApiClient {
 
     async fn api_delete(&self, url: &str, payload: &Value) -> ClientResult<String> {
         match self.primary.api_delete(url, payload).await {
-            Err(error) => match (Self::fallback_status(&error), &self.fallback) {
+            Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("DELETE", url, status);
                     fallback.api_delete(url, payload).await
@@ -380,7 +388,9 @@ mod tests {
     use super::WebApiClient;
     use crate::client::middleware::SpotifyApiMiddleware;
     use rspotify::{
-        clients::BaseClient, http::Query, AuthCodePkceSpotify, Config, Credentials, OAuth, Token,
+        clients::BaseClient,
+        http::{HttpError, Query},
+        AuthCodePkceSpotify, ClientError, Config, Credentials, OAuth, Token,
     };
     use std::{collections::HashSet, sync::Arc};
     use wiremock::{
@@ -547,6 +557,69 @@ mod tests {
                 .api_post("test", &serde_json::json!({ "name": "playlist" }))
                 .await
                 .unwrap(),
+            "fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn player_not_found_does_not_use_fallback() {
+        let primary_server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player/play"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&primary_server)
+            .await;
+        let fallback_server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player/play"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&fallback_server)
+            .await;
+
+        let client = WebApiClient::new(
+            client(&primary_server, false).await,
+            Some(client(&fallback_server, true).await),
+        );
+
+        let error = client
+            .api_put("me/player/play?device_id=device-id", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        let ClientError::Http(error) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        let HttpError::StatusCode(response) = *error else {
+            panic!("unexpected HTTP error: {error:?}");
+        };
+        assert_eq!(response.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn not_found_outside_player_uses_fallback() {
+        let primary_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/test"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&primary_server)
+            .await;
+        let fallback_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/test"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("fallback"))
+            .expect(1)
+            .mount(&fallback_server)
+            .await;
+
+        let client = WebApiClient::new(
+            client(&primary_server, false).await,
+            Some(client(&fallback_server, true).await),
+        );
+
+        assert_eq!(
+            client.api_get("test", &Query::new()).await.unwrap(),
             "fallback"
         );
     }
