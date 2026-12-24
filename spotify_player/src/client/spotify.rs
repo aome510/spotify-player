@@ -68,6 +68,7 @@ impl Spotify {
             .lock()
             .await
             .as_ref()
+            .filter(|session| !session.is_invalid())
             .map(|session| session.device_id().to_string())
     }
 }

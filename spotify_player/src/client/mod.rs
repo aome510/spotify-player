@@ -331,7 +331,6 @@ impl AppClient {
 
     /// Handle a player request using application state to recover when the integrated device is
     /// registered but inactive (`is_active: false`).
-    #[cfg_attr(not(feature = "streaming"), allow(unused_variables))]
     pub(crate) async fn handle_player_request_with_state(
         &self,
         state: &SharedState,
@@ -339,34 +338,109 @@ impl AppClient {
         playback: Option<PlaybackMetadata>,
     ) -> Result<Option<PlaybackMetadata>> {
         #[cfg(feature = "streaming")]
-        if playback.is_none()
-            && state.is_streaming_enabled()
-            && is_recoverable_on_inactive_device(&request)
-        {
-            if let Some(device_id) = self.find_inactive_integrated_device().await? {
-                if handle_player_request_on_inactive_device(&self.api_client, &request, &device_id)
-                    .await?
-                {
-                    tracing::info!(
-                        %device_id,
-                        ?request,
-                        "Recovered player request on inactive integrated device"
-                    );
-                    return Ok(None);
+        if playback.is_none() && state.is_streaming_enabled() {
+            if let Some(action) = InactiveDeviceAction::from_request(&request) {
+                if let Some(device_id) = self.spotify.session_device_id().await {
+                    let devices = self.available_devices().await?;
+                    match classify_inactive_device(&devices, &device_id) {
+                        InactiveDeviceLookup::IntegratedDevice => {
+                            return self
+                                .recover_on_inactive_integrated_device(state, action, &device_id)
+                                .await;
+                        }
+                        InactiveDeviceLookup::ActiveDevicePresent => {
+                            // A device is already active even though `buffered_playback` is `None`
+                            // (e.g. right after a transfer, or another device started playing while
+                            // periodic refresh is disabled). Refresh once and execute against it.
+                            self.retrieve_current_playback(state, true).await?;
+                            let refreshed = state.player.read().buffered_playback.clone();
+                            if refreshed.is_some() {
+                                return self.handle_player_request(request, refreshed).await;
+                            }
+                            self.update_playback_non_blocking(state);
+                        }
+                        InactiveDeviceLookup::Unavailable => {}
+                    }
                 }
             }
         }
 
-        self.handle_player_request(request, playback).await
+        let has_playback = playback.is_some();
+        #[cfg(feature = "streaming")]
+        let stale_recovery = playback.as_ref().and_then(|p| {
+            let action = InactiveDeviceAction::from_stale_request(&request, p.is_playing)?;
+            Some((p.device_id.clone()?, action))
+        });
+
+        match self.handle_player_request(request, playback).await {
+            Ok(playback) => Ok(playback),
+            Err(err) if has_playback && is_not_found_error(&err) => {
+                // Spotify returned 404 (no active device), meaning `buffered_playback` is stale.
+                #[cfg(feature = "streaming")]
+                if state.is_streaming_enabled() {
+                    if let Some((stale_device_id, action)) = stale_recovery {
+                        if self.spotify.session_device_id().await.as_deref()
+                            == Some(stale_device_id.as_str())
+                        {
+                            match self.available_devices().await {
+                                Ok(devices)
+                                    if classify_inactive_device(&devices, &stale_device_id)
+                                        == InactiveDeviceLookup::IntegratedDevice =>
+                                {
+                                    return self
+                                        .recover_on_inactive_integrated_device(
+                                            state,
+                                            action,
+                                            &stale_device_id,
+                                        )
+                                        .await;
+                                }
+                                Ok(_) => {}
+                                Err(dev_err) => {
+                                    tracing::warn!(
+                                        "Failed to check devices after 404 playback error: {dev_err:#}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Refresh playback state so stale `buffered_playback` does not persist
+                // indefinitely when `playback_refresh_duration_in_ms == 0`.
+                self.update_playback_non_blocking(state);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     #[cfg(feature = "streaming")]
-    async fn find_inactive_integrated_device(&self) -> Result<Option<String>> {
-        let Some(integrated_id) = self.spotify.session_device_id().await else {
-            return Ok(None);
-        };
-        let devices = self.available_devices().await?;
-        Ok(select_inactive_integrated_device(&devices, &integrated_id).map(str::to_owned))
+    async fn recover_on_inactive_integrated_device(
+        &self,
+        state: &SharedState,
+        action: InactiveDeviceAction,
+        device_id: &str,
+    ) -> Result<Option<PlaybackMetadata>> {
+        match execute_inactive_device_action(&self.api_client, action, device_id).await {
+            Ok(()) => {
+                tracing::info!(
+                    %device_id,
+                    ?action,
+                    "Recovered player request on inactive integrated device"
+                );
+                Ok(None)
+            }
+            Err(InactiveDeviceError { transferred, err }) => {
+                if transferred {
+                    // The transfer activated the integrated device even though the follow-up
+                    // skip failed; clear stale state and refresh so playback catches up.
+                    state.player.write().buffered_playback = None;
+                    self.update_playback_non_blocking(state);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Handle a player request, return a new playback metadata on success
@@ -2063,69 +2137,125 @@ fn move_seed_track_to_front(tracks: &mut Vec<Track>, seed_track: Track) {
     tracks.insert(0, seed_track);
 }
 
+fn is_not_found_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rspotify::ClientError>(),
+            Some(rspotify::ClientError::Http(http_err))
+                if matches!(
+                    http_err.as_ref(),
+                    rspotify::http::HttpError::StatusCode(resp)
+                        if resp.status() == reqwest::StatusCode::NOT_FOUND
+                )
+        )
+    })
+}
+
 #[cfg(any(feature = "streaming", test))]
-fn is_recoverable_on_inactive_device(request: &PlayerRequest) -> bool {
-    matches!(
-        request,
-        PlayerRequest::Resume
-            | PlayerRequest::ResumePause
-            | PlayerRequest::NextTrack
-            | PlayerRequest::PreviousTrack
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InactiveDeviceAction {
+    Play,
+    Next,
+    Previous,
+}
+
+#[cfg(any(feature = "streaming", test))]
+impl InactiveDeviceAction {
+    fn from_request(request: &PlayerRequest) -> Option<Self> {
+        match request {
+            PlayerRequest::Resume | PlayerRequest::ResumePause => Some(Self::Play),
+            PlayerRequest::NextTrack => Some(Self::Next),
+            PlayerRequest::PreviousTrack => Some(Self::Previous),
+            _ => None,
+        }
+    }
+
+    /// Recovery action when a buffered playback command failed with 404 (no active device).
+    /// Skips `ResumePause` if the stale buffer believed playback was playing, since the
+    /// user intended to pause rather than start playback.
+    fn from_stale_request(request: &PlayerRequest, was_playing: bool) -> Option<Self> {
+        match request {
+            PlayerRequest::ResumePause if was_playing => None,
+            _ => Self::from_request(request),
+        }
+    }
+}
+
+#[cfg(any(feature = "streaming", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InactiveDeviceLookup {
+    /// No device is active and this instance's integrated device is registered.
+    IntegratedDevice,
+    /// A device is already active; do not transfer playback.
+    ActiveDevicePresent,
+    /// No device is active and this instance's integrated device is not registered.
+    Unavailable,
 }
 
 /// Only target the integrated device when no device is active and Spotify already lists it,
 /// avoiding hijacking another active device or waking an unregistered one.
 #[cfg(any(feature = "streaming", test))]
-fn select_inactive_integrated_device<'a>(
-    devices: &'a [rspotify::model::Device],
+fn classify_inactive_device(
+    devices: &[rspotify::model::Device],
     integrated_id: &str,
-) -> Option<&'a str> {
+) -> InactiveDeviceLookup {
     if devices.iter().any(|d| d.is_active) {
-        return None;
-    }
-
-    devices
+        InactiveDeviceLookup::ActiveDevicePresent
+    } else if devices
         .iter()
-        .find(|d| d.id.as_deref() == Some(integrated_id))
-        .and_then(|d| d.id.as_deref())
+        .any(|d| d.id.as_deref() == Some(integrated_id))
+    {
+        InactiveDeviceLookup::IntegratedDevice
+    } else {
+        InactiveDeviceLookup::Unavailable
+    }
 }
 
 #[cfg(any(feature = "streaming", test))]
-async fn handle_player_request_on_inactive_device(
+#[derive(Debug)]
+struct InactiveDeviceError {
+    transferred: bool,
+    err: anyhow::Error,
+}
+
+#[cfg(any(feature = "streaming", test))]
+async fn execute_inactive_device_action(
     api_client: &WebApiClient,
-    request: &PlayerRequest,
+    action: InactiveDeviceAction,
     device_id: &str,
-) -> Result<bool> {
-    match request {
-        PlayerRequest::Resume | PlayerRequest::ResumePause => {
-            api_client.transfer_playback(device_id, Some(true)).await?;
-            Ok(true)
-        }
-        PlayerRequest::NextTrack => {
-            // Transfer without resuming first so Spotify does not briefly play the current track.
-            api_client.transfer_playback(device_id, Some(false)).await?;
-            api_client.next_track(Some(device_id)).await?;
-            Ok(true)
-        }
-        PlayerRequest::PreviousTrack => {
-            api_client.transfer_playback(device_id, Some(false)).await?;
-            api_client.previous_track(Some(device_id)).await?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
+) -> std::result::Result<(), InactiveDeviceError> {
+    // For skip actions, transfer without resuming first so Spotify does not briefly play the current track.
+    let transfer_play = matches!(action, InactiveDeviceAction::Play);
+    api_client
+        .transfer_playback(device_id, Some(transfer_play))
+        .await
+        .map_err(|err| InactiveDeviceError {
+            transferred: false,
+            err: err.into(),
+        })?;
+
+    let follow_up = match action {
+        InactiveDeviceAction::Play => return Ok(()),
+        InactiveDeviceAction::Next => api_client.next_track(Some(device_id)).await,
+        InactiveDeviceAction::Previous => api_client.previous_track(Some(device_id)).await,
+    };
+
+    follow_up.map_err(|err| InactiveDeviceError {
+        transferred: true,
+        err: err.into(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_player_request_on_inactive_device, is_recoverable_on_inactive_device,
-        move_seed_track_to_front, select_inactive_integrated_device, PlayerRequest, WebApiClient,
+        classify_inactive_device, execute_inactive_device_action, is_not_found_error,
+        move_seed_track_to_front, InactiveDeviceAction, InactiveDeviceLookup, PlayerRequest,
+        WebApiClient,
     };
     use crate::state::Track;
     use rspotify::{
-        clients::BaseClient,
+        clients::{BaseClient, OAuthClient},
         model::{Device as ApiDevice, TrackId},
         AuthCodePkceSpotify, Config, Credentials, OAuth, Token,
     };
@@ -2208,77 +2338,113 @@ mod tests {
     }
 
     #[test]
-    fn select_inactive_integrated_device_returns_registered_idle_device() {
+    fn classify_inactive_device_returns_integrated_when_idle() {
         let devices = vec![
             sample_device(Some("other-id"), false),
             sample_device(Some("integrated-id"), false),
         ];
 
         assert_eq!(
-            select_inactive_integrated_device(&devices, "integrated-id"),
-            Some("integrated-id")
+            classify_inactive_device(&devices, "integrated-id"),
+            InactiveDeviceLookup::IntegratedDevice
         );
     }
 
     #[test]
-    fn select_inactive_integrated_device_skips_when_any_device_is_active() {
+    fn classify_inactive_device_detects_active_device() {
         let devices = vec![
             sample_device(Some("phone-id"), true),
             sample_device(Some("integrated-id"), false),
         ];
 
         assert_eq!(
-            select_inactive_integrated_device(&devices, "integrated-id"),
-            None
+            classify_inactive_device(&devices, "integrated-id"),
+            InactiveDeviceLookup::ActiveDevicePresent
         );
 
         let active_integrated = vec![sample_device(Some("integrated-id"), true)];
         assert_eq!(
-            select_inactive_integrated_device(&active_integrated, "integrated-id"),
-            None
+            classify_inactive_device(&active_integrated, "integrated-id"),
+            InactiveDeviceLookup::ActiveDevicePresent
         );
     }
 
     #[test]
-    fn select_inactive_integrated_device_skips_missing_or_idless_devices() {
+    fn classify_inactive_device_returns_unavailable_for_missing_or_idless_devices() {
         let devices = vec![
             sample_device(None, false),
             sample_device(Some("other-id"), false),
         ];
 
         assert_eq!(
-            select_inactive_integrated_device(&devices, "integrated-id"),
-            None
+            classify_inactive_device(&devices, "integrated-id"),
+            InactiveDeviceLookup::Unavailable
         );
         assert_eq!(
-            select_inactive_integrated_device(&[], "integrated-id"),
-            None
+            classify_inactive_device(&[], "integrated-id"),
+            InactiveDeviceLookup::Unavailable
         );
     }
 
     #[test]
-    fn recoverable_requests_match_playback_commands() {
-        assert!(is_recoverable_on_inactive_device(&PlayerRequest::Resume));
-        assert!(is_recoverable_on_inactive_device(
-            &PlayerRequest::ResumePause
-        ));
-        assert!(is_recoverable_on_inactive_device(&PlayerRequest::NextTrack));
-        assert!(is_recoverable_on_inactive_device(
-            &PlayerRequest::PreviousTrack
-        ));
+    fn inactive_device_action_matches_playback_commands() {
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::Resume),
+            Some(InactiveDeviceAction::Play)
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::ResumePause),
+            Some(InactiveDeviceAction::Play)
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::NextTrack),
+            Some(InactiveDeviceAction::Next)
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::PreviousTrack),
+            Some(InactiveDeviceAction::Previous)
+        );
 
-        assert!(!is_recoverable_on_inactive_device(&PlayerRequest::Pause));
-        assert!(!is_recoverable_on_inactive_device(&PlayerRequest::Repeat));
-        assert!(!is_recoverable_on_inactive_device(&PlayerRequest::Shuffle));
-        assert!(!is_recoverable_on_inactive_device(&PlayerRequest::Volume(
-            50
-        )));
-        assert!(!is_recoverable_on_inactive_device(
-            &PlayerRequest::ToggleMute
-        ));
-        assert!(!is_recoverable_on_inactive_device(
-            &PlayerRequest::SeekTrack(chrono::Duration::seconds(10))
-        ));
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::Pause),
+            None
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::Repeat),
+            None
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::Shuffle),
+            None
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::Volume(50)),
+            None
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::ToggleMute),
+            None
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_request(&PlayerRequest::SeekTrack(
+                chrono::Duration::seconds(10)
+            )),
+            None
+        );
+
+        // Stale-playback recovery must not start playing when the user intended to pause.
+        assert_eq!(
+            InactiveDeviceAction::from_stale_request(&PlayerRequest::ResumePause, true),
+            None
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_stale_request(&PlayerRequest::ResumePause, false),
+            Some(InactiveDeviceAction::Play)
+        );
+        assert_eq!(
+            InactiveDeviceAction::from_stale_request(&PlayerRequest::NextTrack, true),
+            Some(InactiveDeviceAction::Next)
+        );
     }
 
     #[tokio::test]
@@ -2297,11 +2463,10 @@ mod tests {
                 .await;
 
             let client = mock_api_client(&server).await;
-            assert!(
-                handle_player_request_on_inactive_device(&client, &request, "integrated-id")
-                    .await
-                    .unwrap()
-            );
+            let action = InactiveDeviceAction::from_request(&request).unwrap();
+            execute_inactive_device_action(&client, action, "integrated-id")
+                .await
+                .unwrap();
         }
     }
 
@@ -2331,11 +2496,10 @@ mod tests {
                 .await;
 
             let client = mock_api_client(&server).await;
-            assert!(
-                handle_player_request_on_inactive_device(&client, &request, "integrated-id")
-                    .await
-                    .unwrap()
-            );
+            let action = InactiveDeviceAction::from_request(&request).unwrap();
+            execute_inactive_device_action(&client, action, "integrated-id")
+                .await
+                .unwrap();
 
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), 2);
@@ -2345,22 +2509,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inactive_device_pause_does_not_call_api() {
+    async fn inactive_device_skip_failure_tracks_whether_transfer_succeeded() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/v1/me/player"))
             .respond_with(ResponseTemplate::new(204))
-            .expect(0)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/me/player/next"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
             .mount(&server)
             .await;
 
         let client = mock_api_client(&server).await;
-        assert!(!handle_player_request_on_inactive_device(
-            &client,
-            &PlayerRequest::Pause,
-            "integrated-id"
-        )
-        .await
-        .unwrap());
+        let err =
+            execute_inactive_device_action(&client, InactiveDeviceAction::Next, "integrated-id")
+                .await
+                .unwrap_err();
+        assert!(err.transferred);
+        assert!(err.err.is::<rspotify::ClientError>());
+
+        let failing_transfer_server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&failing_transfer_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/me/player/next"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&failing_transfer_server)
+            .await;
+
+        let client = mock_api_client(&failing_transfer_server).await;
+        let err =
+            execute_inactive_device_action(&client, InactiveDeviceAction::Next, "integrated-id")
+                .await
+                .unwrap_err();
+        assert!(!err.transferred);
+        assert!(err.err.is::<rspotify::ClientError>());
+    }
+
+    #[tokio::test]
+    async fn is_not_found_error_matches_only_404_responses() {
+        for (status, expected) in [(404, true), (403, false), (500, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/me/player/next"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = mock_api_client(&server).await;
+            let err: anyhow::Error = client
+                .next_track(Some("integrated-id"))
+                .await
+                .unwrap_err()
+                .into();
+            assert_eq!(is_not_found_error(&err), expected, "status {status}");
+        }
+
+        assert!(!is_not_found_error(&anyhow::anyhow!("no playback found")));
     }
 }
