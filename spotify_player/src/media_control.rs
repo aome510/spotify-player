@@ -207,7 +207,6 @@ mod windows {
     use std::mem;
 
     use windows::core::w;
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -254,7 +253,7 @@ mod windows {
                     0,
                     None,
                     None,
-                    instance,
+                    Some(instance.into()),
                     None,
                 )
                 .map_err(|e| format!("Failed to create window: {e}"))?;
