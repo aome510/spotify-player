@@ -255,12 +255,6 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    // librespot depends on hyper-rustls which requires a crypto provider to be set up.
-    // TODO: see if this can be fixed upstream
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .unwrap();
-
     // parse command line arguments
     let args = cli::init_cli()?.get_matches();
 
