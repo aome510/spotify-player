@@ -61,6 +61,15 @@ impl Spotify {
             .clone()
             .expect("non-empty Spotify session")
     }
+
+    #[cfg(feature = "streaming")]
+    pub async fn session_device_id(&self) -> Option<String> {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .map(|session| session.device_id().to_string())
+    }
 }
 
 // TODO: remove the below uses of `maybe_async` crate once
