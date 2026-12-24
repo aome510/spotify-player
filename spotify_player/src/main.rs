@@ -75,8 +75,34 @@ fn init_logging(
     Ok(())
 }
 
+/// Sets the app that macOS notifications are sent on behalf of: the app that launched us
+/// (e.g. the terminal), or Terminal if that's unknown.
+///
+/// Without this, `mac-notification-sys` (used by `notify-rust`) looks up an app named
+/// `use_default` on the first notification, which makes macOS open a
+/// "Where is `use_default`?" app picker.
+#[cfg(all(feature = "notify", target_os = "macos"))]
+fn set_notification_application() {
+    let bundle = std::env::var("__CFBundleIdentifier")
+        .ok()
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| "com.apple.Terminal".to_string());
+    // `set_application` only takes effect on its first call, so a failure can't be retried
+    // with another bundle id. It still stops the `use_default` lookup.
+    if let Err(err) = notify_rust::set_application(&bundle) {
+        tracing::warn!(
+            "Failed to set the macOS notification application to {bundle}, notifications may not be shown: {err:#}"
+        );
+    }
+}
+
 #[tokio::main]
 async fn start_app(state: &state::SharedState) -> Result<()> {
+    #[cfg(all(feature = "notify", target_os = "macos"))]
+    if config::get_config().app_config.enable_notify {
+        set_notification_application();
+    }
+
     // client channels
     let (client_pub, client_sub) = flume::unbounded::<client::ClientRequest>();
 
@@ -121,9 +147,13 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
     client_pub.send(client::ClientRequest::GetUserPlaylists)?;
     client_pub.send(client::ClientRequest::GetUserFollowedArtists)?;
     client_pub.send(client::ClientRequest::GetUserSavedAlbums)?;
-    client_pub.send(client::ClientRequest::GetContext(state::ContextId::Tracks(
-        state::USER_LIKED_TRACKS_ID.to_owned(),
-    )))?;
+    // Loading all liked tracks takes one request per 50 tracks, which can hit Spotify's rate
+    // limit for large libraries. When disabled, they are loaded when the liked tracks page is opened.
+    if config::get_config().app_config.load_liked_tracks_on_startup {
+        client_pub.send(client::ClientRequest::GetContext(state::ContextId::Tracks(
+            state::USER_LIKED_TRACKS_ID.to_owned(),
+        )))?;
+    }
     client_pub.send(client::ClientRequest::GetUserSavedShows)?;
 
     // client socket task (for handling CLI commands)

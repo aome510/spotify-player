@@ -1443,18 +1443,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "enum_dispatch"
-version = "0.3.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd"
-dependencies = [
- "once_cell",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "equator"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2904,121 +2892,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "librespot-audio"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3fe76acb49f58165484303edf0e7bd778f0e6d96f5c59e9d6b6fde1a90d36ff"
-dependencies = [
- "aes",
- "bytes",
- "ctr",
- "futures-util",
- "http-body-util",
- "hyper",
- "hyper-util",
- "librespot-core",
- "log",
- "tempfile",
- "thiserror 2.0.20",
- "tokio",
-]
-
-[[package]]
-name = "librespot-connect"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b2a21e9e19b906c6676b1a515fc5529d5414f69049f5a167dfb2ea3206e5a27"
-dependencies = [
- "futures-util",
- "librespot-core",
- "librespot-playback",
- "librespot-protocol",
- "log",
- "protobuf",
- "rand 0.9.5",
- "serde_json",
- "thiserror 2.0.20",
- "tokio",
- "tokio-stream",
- "uuid",
-]
-
-[[package]]
-name = "librespot-core"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "168bbe1c416980ddd9a969ebd6b50fb6c924eb1a3ded194285fa8ec0e2b1c68b"
-dependencies = [
- "aes",
- "base64 0.22.1",
- "byteorder",
- "bytes",
- "data-encoding",
- "flate2",
- "form_urlencoded",
- "futures-core",
- "futures-util",
- "governor",
- "hmac",
- "http",
- "http-body-util",
- "httparse",
- "hyper",
- "hyper-proxy2",
- "hyper-tls",
- "hyper-util",
- "librespot-oauth",
- "librespot-protocol",
- "log",
- "nonzero_ext",
- "num-bigint",
- "num-derive",
- "num-integer",
- "num-traits",
- "pbkdf2",
- "pin-project-lite",
- "priority-queue",
- "protobuf",
- "protobuf-json-mapping",
- "quick-xml 0.38.4",
- "rand 0.9.5",
- "rand_distr",
- "rsa",
- "serde",
- "serde_json",
- "sha1",
- "shannon",
- "sysinfo",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tokio-stream",
- "tokio-tungstenite",
- "tokio-util",
- "url",
- "uuid",
- "vergen-gitcl",
-]
-
-[[package]]
-name = "librespot-metadata"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a9c688aa2acd3ed2498e31a95d6f2be49c0f18128db8958450ffd628aa88532"
-dependencies = [
- "async-trait",
- "bytes",
- "librespot-core",
- "librespot-protocol",
- "log",
- "protobuf",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "uuid",
-]
-
-[[package]]
 name = "librespot-oauth"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3030,39 +2903,6 @@ dependencies = [
  "reqwest",
  "thiserror 2.0.20",
  "url",
-]
-
-[[package]]
-name = "librespot-playback"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88258620bf3e6808ea1fadd11639648d77c06280b9f5a4c9d14ea79f6f998af6"
-dependencies = [
- "alsa 0.10.0",
- "cpal",
- "form_urlencoded",
- "futures-util",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-audio",
- "jack",
- "libpulse-binding",
- "libpulse-simple-binding",
- "librespot-audio",
- "librespot-core",
- "librespot-metadata",
- "log",
- "portable-atomic",
- "portaudio-rs",
- "rand 0.9.5",
- "rand_distr",
- "rodio",
- "sdl2",
- "shell-words",
- "symphonia",
- "thiserror 2.0.20",
- "tokio",
- "zerocopy",
 ]
 
 [[package]]
@@ -5121,32 +4961,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rspotify"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f906f59b800945449fbcb8ae4e3bcc971e3350e116a560e7aafd5cfadc605a56"
-dependencies = [
- "async-stream",
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "futures",
- "getrandom 0.3.4",
- "getrandom 0.4.3",
- "log",
- "maybe-async",
- "rspotify-http",
- "rspotify-macros",
- "rspotify-model",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.20",
- "url",
- "webbrowser",
-]
-
-[[package]]
 name = "rspotify-http"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5166,20 +4980,6 @@ name = "rspotify-macros"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45373be0355f53d1ca1065b9585be9924c7090c4bdc327ebf5a7924feeea6325"
-
-[[package]]
-name = "rspotify-model"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84b95fb66a9915464f94c7ce94af7f7b429708583bfd6b612f165f335364a8c5"
-dependencies = [
- "chrono",
- "enum_dispatch",
- "serde",
- "serde_json",
- "strum 0.27.2",
- "thiserror 2.0.20",
-]
 
 [[package]]
 name = "rustc-demangle"
@@ -5711,6 +5511,194 @@ dependencies = [
 ]
 
 [[package]]
+name = "spotify-player-librespot-audio"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ef843dfa201664d78b122b5c8ac9e45e22dcbb33451008cce8d84c8b4adf546"
+dependencies = [
+ "aes",
+ "bytes",
+ "ctr",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "log",
+ "spotify-player-librespot-core",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
+name = "spotify-player-librespot-connect"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad49da873c0b35c35d7e3941ae87cc516e9a49ed2e90cef6c1afe8a2643eaaeb"
+dependencies = [
+ "futures-util",
+ "librespot-protocol",
+ "log",
+ "protobuf",
+ "rand 0.9.5",
+ "serde_json",
+ "spotify-player-librespot-core",
+ "spotify-player-librespot-playback",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "uuid",
+]
+
+[[package]]
+name = "spotify-player-librespot-core"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e81b73b4b4714427281a7ee6298a58457233cb1699462d510adf629c185e531c"
+dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "byteorder",
+ "bytes",
+ "data-encoding",
+ "flate2",
+ "form_urlencoded",
+ "futures-core",
+ "futures-util",
+ "governor",
+ "hmac",
+ "http",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-proxy2",
+ "hyper-tls",
+ "hyper-util",
+ "librespot-oauth",
+ "librespot-protocol",
+ "log",
+ "nonzero_ext",
+ "num-bigint",
+ "num-derive",
+ "num-integer",
+ "num-traits",
+ "pbkdf2",
+ "pin-project-lite",
+ "priority-queue",
+ "protobuf",
+ "protobuf-json-mapping",
+ "quick-xml 0.38.4",
+ "rand 0.9.5",
+ "rand_distr",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha1",
+ "shannon",
+ "sysinfo",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "uuid",
+ "vergen",
+ "vergen-gitcl",
+]
+
+[[package]]
+name = "spotify-player-librespot-metadata"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cc23033b77c164f1850863459b72413faa5ad5398d31f608d0e9112d88bdfdf"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "librespot-protocol",
+ "log",
+ "protobuf",
+ "serde",
+ "serde_json",
+ "spotify-player-librespot-core",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
+name = "spotify-player-librespot-playback"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49c2d20f465222274f5fbd88f1a3297a1d96cc688b72745edeec6a17d9e8070a"
+dependencies = [
+ "alsa 0.10.0",
+ "cpal",
+ "form_urlencoded",
+ "futures-util",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-audio",
+ "jack",
+ "libpulse-binding",
+ "libpulse-simple-binding",
+ "log",
+ "portable-atomic",
+ "portaudio-rs",
+ "rand 0.9.5",
+ "rand_distr",
+ "rodio",
+ "sdl2",
+ "shell-words",
+ "spotify-player-librespot-audio",
+ "spotify-player-librespot-core",
+ "spotify-player-librespot-metadata",
+ "symphonia",
+ "thiserror 2.0.20",
+ "tokio",
+ "zerocopy",
+]
+
+[[package]]
+name = "spotify-player-rspotify"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "911cd35f92b31bf7c83a23be5424399f3f106dad63081e2fc13270fc43d59826"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "getrandom 0.4.3",
+ "log",
+ "maybe-async",
+ "rspotify-http",
+ "rspotify-macros",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "spotify-player-rspotify-model",
+ "thiserror 2.0.20",
+ "url",
+ "webbrowser",
+]
+
+[[package]]
+name = "spotify-player-rspotify-model"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbac2f602b37edea2e89ba709d6a2d64f9c53e4c5bd9887d62bb77e040aca2e0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "strum 0.27.2",
+ "thiserror 2.0.20",
+ "whichever",
+]
+
+[[package]]
 name = "spotify_player"
 version = "0.25.2"
 dependencies = [
@@ -5733,10 +5721,6 @@ dependencies = [
  "html-escape",
  "http",
  "image",
- "librespot-connect",
- "librespot-core",
- "librespot-metadata",
- "librespot-playback",
  "log",
  "maybe-async",
  "notify-rust",
@@ -5748,20 +5732,23 @@ dependencies = [
  "regex",
  "reqwest",
  "reqwest-middleware",
- "rspotify",
  "rustfft",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "souvlaki",
+ "spotify-player-librespot-connect",
+ "spotify-player-librespot-core",
+ "spotify-player-librespot-metadata",
+ "spotify-player-librespot-playback",
+ "spotify-player-rspotify",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
  "ttl_cache",
  "unicode-bidi",
- "vergen",
  "which 8.0.6",
  "windows 0.58.0",
  "winit",
@@ -7104,6 +7091,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bae2f2b2b816647a1cab1acc91f5bd20812d53cb344382635ec2181940c8034f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "whichever"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fbd136280024fcea640248003e253b7710149dd8b1e225df46e17c12be0b50c"
+dependencies = [
+ "whichever-macros",
+]
+
+[[package]]
+name = "whichever-macros"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cddae289e42c5eedab18f8298925019e0a27f51064e076b664cae75bbf680019"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
 ]
 
 [[package]]
