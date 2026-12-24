@@ -557,7 +557,7 @@ By default, cache files are stored in `$HOME/.cache/spotify-player` (logs, crede
 
 Logs are stored in `$APP_CACHE_FOLDER/spotify-player-*.log`. For debugging or issues, check the backtrace file in `$APP_CACHE_FOLDER/spotify-player-*.backtrace`.
 
-Set the `RUST_LOG` environment variable to control [logging level](https://docs.rs/log/0.4.14/log/enum.Level.html). Default is `spotify_player=INFO`.
+Set `RUST_LOG` to control [logging filters](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html). The default is `spotify_player=info,librespot=info`.
 
 ## Acknowledgement
 

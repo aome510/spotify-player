@@ -304,7 +304,7 @@ impl AppClient {
         // shutdown old streaming connection and replace it with a new connection
         if let Some(conn) = stream_conn.as_ref() {
             if let Err(err) = conn.shutdown() {
-                log::error!("Failed to shutdown old streaming connection: {err:#}");
+                tracing::error!("Failed to shut down old streaming connection: {err:#}");
             }
         }
         *stream_conn = Some(new_conn);

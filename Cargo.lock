@@ -5912,7 +5912,6 @@ dependencies = [
  "html-escape",
  "http",
  "image",
- "log",
  "maybe-async",
  "notify-rust",
  "open",

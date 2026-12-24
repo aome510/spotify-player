@@ -125,7 +125,7 @@ pub fn render_playback_window(
                 rspotify::model::PlayableItem::Track(track) => track.duration,
                 rspotify::model::PlayableItem::Episode(episode) => episode.duration,
                 rspotify::model::PlayableItem::Unknown(item) => {
-                    log::warn!("Unknown playback item: {item:?}");
+                    tracing::warn!("Unknown playback item: {item:?}");
                     return other_rect;
                 }
             };
