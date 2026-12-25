@@ -1,12 +1,12 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use rspotify::model::Id;
+use rspotify::model::{Id, PlayableItem};
 use tracing::Instrument;
 
 use crate::{
     config,
-    state::{ContextId, ContextPageType, ContextPageUIState, PageState, PlayableId, SharedState},
+    state::{ContextId, ContextPageType, ContextPageUIState, PageState, SharedState},
 };
 
 use crate::utils::map_join;
@@ -14,7 +14,7 @@ use crate::utils::map_join;
 use super::ClientRequest;
 
 struct PlayerEventHandlerState {
-    ended_playable_uri: Option<String>,
+    ended_playable_key: Option<String>,
     last_get_context: Instant,
     last_playback_refresh: Instant,
     last_queue_refresh: Option<(String, Instant)>,
@@ -67,45 +67,46 @@ fn handle_playback_change_event(
     handler_state: &mut PlayerEventHandlerState,
 ) -> anyhow::Result<()> {
     let player = state.player.read();
-    let (playback, id, duration) = match (
+    let (Some(playback), Some(item)) = (
         player.buffered_playback.as_ref(),
         player.currently_playing(),
-    ) {
-        (Some(playback), Some(rspotify::model::PlayableItem::Track(track))) => {
-            let Some(id) = &track.id else {
-                // Local tracks have no Spotify URI to compare against the queue.
-                handler_state.ended_playable_uri = None;
-                handler_state.last_queue_refresh = None;
-                return Ok(());
-            };
-            (playback, PlayableId::Track(id.as_ref()), track.duration)
-        }
-        (Some(playback), Some(rspotify::model::PlayableItem::Episode(episode))) => (
-            playback,
-            PlayableId::Episode(episode.id.as_ref()),
-            episode.duration,
-        ),
-        _ => return Ok(()),
+    ) else {
+        return Ok(());
     };
-    let playable_uri = id.uri();
+    let (duration, name) = match item {
+        PlayableItem::Track(track) => (track.duration, &track.name),
+        PlayableItem::Episode(episode) => (episode.duration, &episode.name),
+        PlayableItem::Unknown(_) => return Ok(()),
+    };
+    let id = item.id();
 
     let playback_ended = player
         .playback_progress()
         .is_some_and(|progress| progress >= duration && playback.is_playing);
-    if playback_ended && handler_state.ended_playable_uri.as_deref() != Some(&playable_uri) {
-        client_pub.send(ClientRequest::GetCurrentPlayback)?;
-        handler_state.ended_playable_uri = Some(playable_uri.clone());
-    } else if !playback_ended {
-        handler_state.ended_playable_uri = None;
+    if playback_ended {
+        // Local tracks lack a Spotify URI but still need an end-of-track refresh.
+        let key = id
+            .as_ref()
+            .map_or_else(|| format!("local:{name}:{duration}"), Id::uri);
+        if handler_state.ended_playable_key.as_ref() != Some(&key) {
+            client_pub.send(ClientRequest::GetCurrentPlayback)?;
+            handler_state.ended_playable_key = Some(key);
+        }
+    } else {
+        handler_state.ended_playable_key = None;
     }
 
-    let queue_needs_refresh = player.queue.as_ref().is_none_or(|queue| {
-        queue
-            .currently_playing
-            .as_ref()
-            .is_none_or(|queue_item| queue_item.id().is_some_and(|queued| queued != id))
-    });
-    if queue_needs_refresh {
+    let Some(id) = id else {
+        handler_state.last_queue_refresh = None;
+        return Ok(());
+    };
+    let queued_id = player
+        .queue
+        .as_ref()
+        .and_then(|queue| queue.currently_playing.as_ref())
+        .and_then(PlayableItem::id);
+    if queued_id.is_none_or(|queued| queued != id) {
+        let playable_uri = id.uri();
         let should_refresh =
             handler_state
                 .last_queue_refresh
@@ -235,7 +236,7 @@ pub fn start_player_event_watcher(state: &SharedState, client_pub: &flume::Sende
     let mut handler_state = PlayerEventHandlerState {
         last_get_context: Instant::now(),
         last_playback_refresh: Instant::now(),
-        ended_playable_uri: None,
+        ended_playable_key: None,
         last_queue_refresh: None,
     };
 
@@ -262,45 +263,73 @@ pub fn start_player_event_watcher(state: &SharedState, client_pub: &flume::Sende
 mod tests {
     use super::*;
     use crate::state::{PlaybackMetadata, State};
-    use rspotify::model::{CurrentUserQueue, PlayableItem, TrackId};
+    use rspotify::model::{CurrentUserQueue, TrackId};
     use std::sync::Arc;
 
-    #[test]
-    fn watcher_skips_missing_ids_and_resumes_queue_refresh_for_identifiable_tracks() {
+    fn watcher() -> (SharedState, PlayerEventHandlerState) {
         config::init_test_config();
         let state = Arc::new(State::new(false, Arc::default()));
-        let (tx, rx) = flume::unbounded();
-        let mut handler = PlayerEventHandlerState {
-            ended_playable_uri: None,
+        let handler = PlayerEventHandlerState {
+            ended_playable_key: None,
             last_get_context: Instant::now(),
             last_playback_refresh: Instant::now(),
             last_queue_refresh: None,
         };
-        let mut playback = crate::client::tests::local_playback();
+        let playback = crate::client::tests::local_playback();
         state.player.write().buffered_playback = Some(PlaybackMetadata::from_playback(&playback));
-        state.player.write().playback = Some(playback.clone());
+        state.player.write().playback = Some(playback);
+        state.player.write().playback_last_updated_time = Some(Instant::now());
+        (state, handler)
+    }
+
+    #[test]
+    fn local_track_end_refreshes_playback_once_without_requesting_the_queue() {
+        let (state, mut handler) = watcher();
+        let (tx, rx) = flume::unbounded();
+        for _ in 0..2 {
+            state.player.write().playback.as_mut().unwrap().progress =
+                Some(chrono::Duration::zero());
+            handle_playback_change_event(&state, &tx, &mut handler).unwrap();
+            assert!(rx.is_empty());
+
+            state.player.write().playback.as_mut().unwrap().progress =
+                Some(chrono::Duration::minutes(1));
+            handle_playback_change_event(&state, &tx, &mut handler).unwrap();
+            handle_playback_change_event(&state, &tx, &mut handler).unwrap();
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::GetCurrentPlayback)
+            ));
+            assert!(rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn identifiable_track_refreshes_a_queue_with_a_missing_id_and_throttles_retries() {
+        let (state, mut handler) = watcher();
+        let (tx, rx) = flume::unbounded();
         handle_playback_change_event(&state, &tx, &mut handler).unwrap();
         assert!(rx.is_empty());
 
         state.player.write().queue = Some(CurrentUserQueue {
-            currently_playing: playback.item.clone(),
+            currently_playing: crate::client::tests::local_playback().item,
             queue: Vec::new(),
         });
-        let Some(PlayableItem::Track(track)) = &mut playback.item else {
-            unreachable!()
-        };
-        track.id = Some(TrackId::from_id("remote").unwrap());
-        state.player.write().playback = Some(playback);
-        handle_playback_change_event(&state, &tx, &mut handler).unwrap();
-        assert!(rx.is_empty());
-
-        state.player.write().queue = None;
-        handle_playback_change_event(&state, &tx, &mut handler).unwrap();
-        handle_playback_change_event(&state, &tx, &mut handler).unwrap();
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(ClientRequest::GetCurrentUserQueue)
-        ));
-        assert!(rx.is_empty());
+        for id in ["first", "second"] {
+            let mut playback = crate::client::tests::local_playback();
+            let Some(PlayableItem::Track(track)) = &mut playback.item else {
+                unreachable!()
+            };
+            track.is_local = false;
+            track.id = Some(TrackId::from_id(id).unwrap());
+            state.player.write().playback = Some(playback);
+            handle_playback_change_event(&state, &tx, &mut handler).unwrap();
+            handle_playback_change_event(&state, &tx, &mut handler).unwrap();
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::GetCurrentUserQueue)
+            ));
+            assert!(rx.is_empty());
+        }
     }
 }
