@@ -130,11 +130,15 @@ pub fn render_playback_window(
                 }
             };
 
-            let progress = std::cmp::min(
-                player.playback_progress().expect("non-empty playback"),
-                duration,
-            );
-            render_playback_progress_bar(frame, ui, progress, duration, progress_bar_rect);
+            if let Some(progress) = player.playback_progress() {
+                render_playback_progress_bar(
+                    frame,
+                    ui,
+                    progress.min(duration),
+                    duration,
+                    progress_bar_rect,
+                );
+            }
             #[cfg(feature = "streaming")]
             if let Some(vis_r) = vis_rect {
                 super::streaming::render_audio_visualization(frame, state, &ui.theme, vis_r);
@@ -342,7 +346,11 @@ fn construct_playback_text(
             },
             "{genres}" => match playable {
                 rspotify::model::PlayableItem::Track(full_track) => {
-                    let genre = match data.caches.genres.get(&full_track.artists[0].name) {
+                    let genre = match full_track
+                        .artists
+                        .first()
+                        .and_then(|artist| data.caches.genres.get(&artist.name))
+                    {
                         Some(genres) => &format_genres(genres, configs.app_config.genre_num),
                         None => "no genre",
                     };

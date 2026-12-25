@@ -369,7 +369,7 @@ To enable desktop notifications, build with the `notify` feature (disabled by de
 cargo install spotify_player --features notify
 ```
 
-**Note**: Notification support is limited on macOS and Windows compared to Linux.
+Notifications still show the track or episode text when cover art is unavailable. Notification support is limited on macOS and Windows compared to Linux.
 
 On macOS, notifications are sent on behalf of the app that launched `spotify_player` (e.g. your terminal), so that app needs notification permission in System Settings. When it can't be detected (e.g. over SSH), Terminal is used. Under `tmux`, notifications are sent on behalf of the terminal that started the `tmux` server.
 
