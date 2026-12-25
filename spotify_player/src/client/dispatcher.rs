@@ -2,8 +2,11 @@ use std::collections::HashMap;
 
 use anyhow::{Context as _, Result};
 use rspotify::model::Id as _;
-use tokio::task::{Id, JoinSet};
-use tracing::Instrument;
+use tokio::{
+    task::{Id, JoinSet},
+    time::Instant,
+};
+use tracing::{Instrument, Span};
 
 use super::{handlers, AppClient, ClientRequest, ClientResponse, PlaylistChange};
 use crate::state::{
@@ -11,10 +14,16 @@ use crate::state::{
     USER_LIKED_TRACKS_ID, USER_LIKED_TRACKS_URI,
 };
 
+struct CompletedRequest {
+    response: ClientResponse,
+    started: Instant,
+    span: Span,
+}
+
 pub struct RequestDispatcher<'a> {
     client: &'a AppClient,
     state: &'a SharedState,
-    tasks: JoinSet<Result<ClientResponse>>,
+    tasks: JoinSet<Result<CompletedRequest>>,
     // A URI can be reused after invalidation while its old task is still running.
     contexts: HashMap<String, Id>,
     refresh_liked: bool,
@@ -91,15 +100,18 @@ impl<'a> RequestDispatcher<'a> {
         let client = self.client.clone();
         let state = self.state.clone();
         let span = tracing::info_span!("client_request", ?request);
-        let task = self.tasks.spawn(
-            async move {
-                let timer = tokio::time::Instant::now();
-                let result = client.handle_request(&state, request).await;
-                tracing::debug!("Client request took {}ms", timer.elapsed().as_millis());
-                result
-            }
-            .instrument(span),
-        );
+        let started = Instant::now();
+        let task = self.tasks.spawn(async move {
+            let response = client
+                .handle_request(&state, request)
+                .instrument(span.clone())
+                .await?;
+            Ok(CompletedRequest {
+                response,
+                started,
+                span,
+            })
+        });
         if let Some(uri) = key {
             self.contexts.insert(uri, task.id());
         }
@@ -134,10 +146,11 @@ impl<'a> RequestDispatcher<'a> {
         self.complete_next().await
     }
 
-    fn apply(&mut self, id: Id, response: ClientResponse) -> Result<()> {
+    fn apply(&mut self, id: Id, completed: CompletedRequest) -> Result<()> {
         use ClientResponse as Response;
+        let _entered = completed.span.enter();
         let state = self.state;
-        match response {
+        match completed.response {
             Response::Done => {}
             #[cfg(feature = "streaming")]
             Response::SessionRestarted => self.reset_caches(),
@@ -233,6 +246,10 @@ impl<'a> RequestDispatcher<'a> {
                 state.data.write().user_data.remove(&item);
             }
         }
+        tracing::info!(
+            "Successfully handled the client request, took: {}ms",
+            completed.started.elapsed().as_millis()
+        );
         Ok(())
     }
 }
