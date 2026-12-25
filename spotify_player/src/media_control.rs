@@ -74,6 +74,29 @@ fn update_control_metadata(
     Ok(())
 }
 
+/// Report the playback volume, `set_volume` is only available on MPRIS
+#[cfg(all(unix, not(target_os = "macos")))]
+fn update_control_volume(
+    state: &SharedState,
+    controls: &mut MediaControls,
+    prev_volume: &mut Option<u32>,
+) -> Result<(), souvlaki::Error> {
+    let volume = state
+        .player
+        .read()
+        .current_playback()
+        .and_then(|p| p.device.volume_percent);
+
+    if volume != *prev_volume {
+        if let Some(volume) = volume {
+            controls.set_volume(f64::from(volume) / 100.0)?;
+        }
+        *prev_volume = volume;
+    }
+
+    Ok(())
+}
+
 /// Start the application's media control event watcher
 pub fn start_event_watcher(
     state: &SharedState,
@@ -136,7 +159,7 @@ pub fn start_event_watcher(
             MediaControlEvent::SetVolume(volume) => {
                 client_pub
                     .send(ClientRequest::Player(PlayerRequest::Volume(
-                        (volume * 100.0) as u8,
+                        (volume * 100.0).round() as u8,
                     )))
                     .unwrap_or_default();
             }
@@ -187,8 +210,12 @@ pub fn start_event_watcher(
     // [1]: https://github.com/Sinono3/souvlaki/blob/b4d47bb2797ffdd625c17192df640510466762e1/src/platform/linux/mod.rs#L450
     let refresh_duration = std::time::Duration::from_secs(1);
     let mut info = String::new();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut volume = None;
     loop {
         update_control_metadata(state, &mut controls, &mut info)?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        update_control_volume(state, &mut controls, &mut volume)?;
         std::thread::sleep(refresh_duration);
 
         // this must be run repeatedly to ensure that
