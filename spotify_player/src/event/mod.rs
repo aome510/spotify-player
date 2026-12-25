@@ -102,6 +102,23 @@ fn handle_mouse_event(
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn unavailable_relative_controls_consume_the_key_sequence_and_count() {
+    config::init_test_config();
+    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+    let (tx, rx) = flume::unbounded();
+    for key in ['>', '<', '+', '-'] {
+        for c in ['5', key] {
+            handle_key_event(KeyCode::Char(c).into(), &tx, &state).unwrap();
+        }
+        let ui = state.ui.lock();
+        assert_eq!(ui.count_prefix, None);
+        assert!(ui.input_key_sequence.keys.is_empty());
+    }
+    assert!(rx.is_empty());
+}
+
 // Handle a terminal key pressed event
 fn handle_key_event(
     event: crossterm::event::KeyEvent,
@@ -582,10 +599,9 @@ fn handle_global_command(
             client_pub.send(ClientRequest::player(state, PlayerRequest::Shuffle)?)?;
         }
         Command::VolumeChange { offset } => {
-            client_pub.send(ClientRequest::player(
-                state,
-                PlayerAction::ChangeVolume(offset),
-            )?)?;
+            if let Ok(request) = ClientRequest::player(state, PlayerAction::ChangeVolume(offset)) {
+                client_pub.send(request)?;
+            }
         }
         Command::Mute => {
             client_pub.send(ClientRequest::player(state, PlayerRequest::ToggleMute)?)?;
@@ -603,7 +619,9 @@ fn handle_global_command(
             if matches!(command, Command::SeekBackward { .. }) {
                 delta = -delta;
             }
-            client_pub.send(ClientRequest::player(state, PlayerAction::SeekBy(delta))?)?;
+            if let Ok(request) = ClientRequest::player(state, PlayerAction::SeekBy(delta)) {
+                client_pub.send(request)?;
+            }
         }
         Command::OpenCommandHelp => {
             ui.new_page(PageState::CommandHelp { scroll_offset: 0 });

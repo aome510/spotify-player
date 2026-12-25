@@ -11,7 +11,11 @@ use crate::state::{
 pub(super) enum ClientResponse {
     Done,
     CurrentPlayback(Option<Box<CurrentPlaybackContext>>),
-    PlayerUpdated(Option<PlaybackMetadata>),
+    PlayerUpdated {
+        before: Option<PlaybackMetadata>,
+        after: Option<PlaybackMetadata>,
+        wrote_volume: bool,
+    },
     RefreshPlayback(Result<()>),
     PlaybackNotFound {
         stale: PlaybackMetadata,

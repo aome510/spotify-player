@@ -16,8 +16,8 @@ use crate::{
     client::{AppClient, ClientRequest, PlayerAction, PlayerRequest},
     config::{self, get_cache_folder_path},
     state::{
-        AlbumId, ArtistId, Context, ContextId, Id, PlayableId, Playback, PlayerState, PlaylistId,
-        SharedState, TrackId,
+        AlbumId, ArtistId, Context, ContextId, Id, PlayableId, Playback, PlaybackMetadata,
+        PlayerState, PlaylistId, SharedState, TrackId,
     },
 };
 use rspotify::{
@@ -430,20 +430,32 @@ async fn handle_playback_request(
         Command::Volume {
             percent,
             is_offset: false,
-        } => PlayerRequest::Volume(percent.try_into()?).into(),
+        } => PlayerAction::SetVolume(percent.try_into()?),
         Command::Seek(offset) => PlayerAction::SeekBy(
             chrono::Duration::try_milliseconds(offset).context("invalid seek offset")?,
         ),
     };
 
     if let Some((state, tx)) = app {
+        let action = if let PlayerAction::SeekBy(delta) = action {
+            let snapshot = client
+                .current_playback2()
+                .await?
+                .context("no active playback")?;
+            PlayerAction::SeekFrom {
+                progress: snapshot.progress.context("playback has no progress")?,
+                delta,
+                playback: PlaybackMetadata::from_playback(&snapshot),
+            }
+        } else {
+            action
+        };
         tx.send(ClientRequest::player(state, action)?)?;
     } else {
         let mut player = PlayerState::default();
         player.apply_playback(client.current_playback2().await?, true);
-        client
-            .handle_player_request(action.resolve(&player)?, player.buffered_playback)
-            .await?;
+        let (command, playback) = action.resolve(&player)?;
+        client.handle_player_request(command, playback).await?;
     }
     Ok(())
 }
@@ -872,4 +884,78 @@ async fn handle_lyrics_request(
     }
 
     Ok(output.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::tests::{local_playback, mock_app};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[tokio::test]
+    async fn socket_seek_uses_one_fresh_snapshot_for_progress_and_target() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let mut playback = local_playback();
+        playback.progress = Some(chrono::Duration::seconds(5));
+        state
+            .player
+            .write()
+            .apply_playback(Some(playback.clone()), true);
+        playback.device.id = Some("phone".into());
+        playback.progress = Some(chrono::Duration::seconds(30));
+        Mock::given(method("GET"))
+            .and(path("/v1/me/player"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(playback))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (tx, rx) = flume::unbounded();
+        handle_playback_request(&client, Some((&state, &tx)), Command::Seek(-5000))
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), ClientRequest::Player {
+            command: PlayerRequest::SeekTrack(position), playback: Some(target), ..
+        } if position == chrono::Duration::seconds(25) && target.device_id.as_deref() == Some("phone")));
+    }
+
+    #[tokio::test]
+    async fn socket_absolute_volume_requires_a_known_volume_but_accepts_zero() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let (tx, rx) = flume::unbounded();
+        let set_volume = || {
+            handle_playback_request(
+                &client,
+                Some((&state, &tx)),
+                Command::Volume {
+                    percent: 25,
+                    is_offset: false,
+                },
+            )
+        };
+        assert!(set_volume().await.is_err());
+        let mut playback = local_playback();
+        playback.device.volume_percent = None;
+        state
+            .player
+            .write()
+            .apply_playback(Some(playback.clone()), true);
+        assert!(set_volume().await.is_err());
+        assert!(rx.is_empty());
+        playback.device.volume_percent = Some(0);
+        state.player.write().apply_playback(Some(playback), true);
+        set_volume().await.unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::Player {
+                command: PlayerRequest::Volume(25),
+                ..
+            }
+        ));
+    }
 }

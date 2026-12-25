@@ -26,8 +26,17 @@ pub enum PlayerRequest {
 pub enum PlayerAction {
     Command(PlayerRequest),
     ChangeVolume(i32),
+    SetVolume(u8),
     SeekBy(chrono::Duration),
-    SeekAt { column: u16, width: u16 },
+    SeekFrom {
+        progress: chrono::Duration,
+        delta: chrono::Duration,
+        playback: PlaybackMetadata,
+    },
+    SeekAt {
+        column: u16,
+        width: u16,
+    },
     TransferTo(usize),
 }
 
@@ -85,10 +94,10 @@ pub enum ClientRequest {
 
 impl ClientRequest {
     pub fn player(state: &State, action: impl Into<PlayerAction>) -> Result<Self> {
-        let player = state.player.read();
+        let (command, playback) = action.into().resolve(&state.player.read())?;
         Ok(Self::Player {
-            command: action.into().resolve(&player)?,
-            playback: player.buffered_playback.clone(),
+            command,
+            playback,
             #[cfg(feature = "streaming")]
             streaming: state.is_streaming_enabled(),
         })
@@ -96,24 +105,46 @@ impl ClientRequest {
 }
 
 impl PlayerAction {
-    pub fn resolve(self, player: &PlayerState) -> Result<PlayerRequest> {
-        Ok(match self {
+    pub fn resolve(
+        self,
+        player: &PlayerState,
+    ) -> Result<(PlayerRequest, Option<PlaybackMetadata>)> {
+        let volume = || {
+            player
+                .buffered_playback
+                .as_ref()
+                .and_then(|p| p.volume)
+                .context("playback has no volume")
+        };
+        let seek = |progress: chrono::Duration, delta: chrono::Duration| -> Result<_> {
+            let position = progress
+                .checked_add(&delta)
+                .context("invalid seek position")?;
+            Ok(PlayerRequest::SeekTrack(
+                position.max(chrono::Duration::zero()),
+            ))
+        };
+        let command = match self {
             Self::Command(command) => command,
             Self::ChangeVolume(offset) => {
-                let volume = player
-                    .buffered_playback
-                    .as_ref()
-                    .and_then(|p| p.volume)
-                    .context("playback has no volume")?;
-                PlayerRequest::Volume(volume.saturating_add_signed(offset).min(100) as u8)
+                PlayerRequest::Volume(volume()?.saturating_add_signed(offset).min(100) as u8)
             }
-            Self::SeekBy(delta) => {
-                let position = player
+            Self::SetVolume(percent) => {
+                volume()?;
+                PlayerRequest::Volume(percent)
+            }
+            Self::SeekBy(delta) => seek(
+                player
                     .playback_progress()
-                    .context("playback has no progress")?
-                    .checked_add(&delta)
-                    .context("invalid seek position")?;
-                PlayerRequest::SeekTrack(position.max(chrono::Duration::zero()))
+                    .context("playback has no progress")?,
+                delta,
+            )?,
+            Self::SeekFrom {
+                progress,
+                delta,
+                playback,
+            } => {
+                return Ok((seek(progress, delta)?, Some(playback)));
             }
             Self::SeekAt { column, width } => {
                 use rspotify::model::PlayableItem;
@@ -138,7 +169,8 @@ impl PlayerAction {
                 let playing = player.playback.as_ref().is_some_and(|p| p.is_playing);
                 PlayerRequest::TransferPlayback(device.id.clone(), playing)
             }
-        })
+        };
+        Ok((command, player.buffered_playback.clone()))
     }
 }
 

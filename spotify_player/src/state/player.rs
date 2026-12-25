@@ -26,6 +26,48 @@ pub struct PlayerState {
 }
 
 impl PlayerState {
+    /// Merge a completed command and report whether a conflicting write needs reconciliation.
+    pub fn apply_player_update(
+        &mut self,
+        before: Option<PlaybackMetadata>,
+        after: Option<PlaybackMetadata>,
+        wrote_volume: bool,
+    ) -> bool {
+        let (Some(current), Some(before)) = (&mut self.buffered_playback, before) else {
+            return false;
+        };
+        if current.device_id != before.device_id
+            || (current.device_id.is_none() && current.device_name != before.device_name)
+        {
+            return false;
+        }
+        let Some(after) = after else {
+            // A successful start or transfer invalidates the old device's buffer.
+            self.buffered_playback = None;
+            return false;
+        };
+        if current.is_playing == before.is_playing {
+            current.is_playing = after.is_playing;
+        }
+        if current.shuffle_state == before.shuffle_state {
+            current.shuffle_state = after.shuffle_state;
+        }
+        if before.repeat_state != after.repeat_state {
+            if current.repeat_state == before.repeat_state {
+                current.repeat_state = after.repeat_state;
+            }
+            return current.repeat_state != after.repeat_state;
+        }
+        if wrote_volume {
+            let volume = (after.volume, after.mute_state);
+            if (current.volume, current.mute_state) == (before.volume, before.mute_state) {
+                (current.volume, current.mute_state) = volume;
+            }
+            return (current.volume, current.mute_state) != volume;
+        }
+        false
+    }
+
     /// Apply a server snapshot and report whether to load metadata for a new item.
     pub fn apply_playback(
         &mut self,
@@ -52,7 +94,11 @@ impl PlayerState {
             self.buffered_playback = playback.as_ref().map(|snapshot| {
                 let mut buffer = PlaybackMetadata::from_playback(snapshot);
                 // Spotify doesn't expose the volume to restore when unmuting.
-                if let Some(previous) = &self.buffered_playback {
+                if let Some(previous) = self
+                    .buffered_playback
+                    .as_ref()
+                    .filter(|_| buffer.volume.unwrap_or_default() == 0)
+                {
                     buffer.mute_state = previous.mute_state;
                     buffer.volume = previous.mute_state.or(buffer.volume);
                 }

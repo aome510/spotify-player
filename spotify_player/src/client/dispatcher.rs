@@ -10,9 +10,9 @@ use tracing::{Instrument, Span};
 
 use super::{handlers, AppClient, ClientRequest, ClientResponse, PlaylistChange};
 use crate::state::{
-    store_data_into_file_cache, ContextId, FileCacheKey, Item, ItemId, MemoryCaches,
-    PlaylistFolderItem, SharedState, TTL_CACHE_DURATION, USER_LIKED_TRACKS_ID,
-    USER_LIKED_TRACKS_URI,
+    store_data_into_file_cache, ContextId, ContextPageType, FileCacheKey, Item, ItemId,
+    MemoryCaches, PageState, PlaylistFolderItem, SharedState, TTL_CACHE_DURATION,
+    USER_LIKED_TRACKS_ID, USER_LIKED_TRACKS_URI,
 };
 
 struct CompletedRequest {
@@ -21,14 +21,23 @@ struct CompletedRequest {
     span: Span,
 }
 
+#[derive(PartialEq, Eq)]
+enum LikedRefresh {
+    None,
+    Queued,
+    // A library edit makes the in-flight read stale, unlike a second read.
+    Invalidated,
+}
+
 pub struct RequestDispatcher<'a> {
     client: &'a AppClient,
     state: &'a SharedState,
     tasks: JoinSet<Result<CompletedRequest>>,
     // A URI can be reused after invalidation while its old task is still running.
     contexts: HashMap<String, Id>,
-    refresh_liked: bool,
+    refresh_liked: LikedRefresh,
     scheduled_playback: Option<Id>,
+    reconcile_after: Option<Instant>,
 }
 
 impl<'a> RequestDispatcher<'a> {
@@ -38,8 +47,9 @@ impl<'a> RequestDispatcher<'a> {
             state,
             tasks: JoinSet::new(),
             contexts: HashMap::new(),
-            refresh_liked: false,
+            refresh_liked: LikedRefresh::None,
             scheduled_playback: None,
+            reconcile_after: None,
         }
     }
 
@@ -80,8 +90,26 @@ impl<'a> RequestDispatcher<'a> {
 
     fn reset_caches(&mut self) {
         self.contexts.clear();
-        self.refresh_liked = false;
+        self.refresh_liked = LikedRefresh::None;
         self.state.data.write().caches = MemoryCaches::new();
+
+        // The page watcher doesn't load Tracks contexts, even when the page is still opening.
+        let displayed = match self.state.ui.lock().current_page() {
+            PageState::Context {
+                id,
+                context_page_type,
+                ..
+            } => match context_page_type {
+                ContextPageType::Browsing(id) => Some(id.clone()),
+                ContextPageType::CurrentPlaying => id
+                    .clone()
+                    .or_else(|| self.state.player.read().playing_context_id()),
+            },
+            _ => None,
+        };
+        if let Some(id @ ContextId::Tracks(_)) = displayed {
+            self.dispatch(ClientRequest::GetContext(id));
+        }
     }
 
     fn dispatch(&mut self, request: ClientRequest) {
@@ -89,7 +117,9 @@ impl<'a> RequestDispatcher<'a> {
             ClientRequest::GetContext(id) => {
                 let uri = id.uri();
                 if self.contexts.contains_key(&uri) {
-                    self.refresh_liked |= uri == USER_LIKED_TRACKS_URI;
+                    if uri == USER_LIKED_TRACKS_URI && self.refresh_liked == LikedRefresh::None {
+                        self.refresh_liked = LikedRefresh::Queued;
+                    }
                     return;
                 }
                 if uri != USER_LIKED_TRACKS_URI
@@ -177,8 +207,10 @@ impl<'a> RequestDispatcher<'a> {
         if result.is_err() {
             self.contexts.retain(|_, owner| *owner != id);
         }
-        if self.refresh_liked && !self.contexts.contains_key(USER_LIKED_TRACKS_URI) {
-            self.refresh_liked = false;
+        if self.refresh_liked != LikedRefresh::None
+            && !self.contexts.contains_key(USER_LIKED_TRACKS_URI)
+        {
+            self.refresh_liked = LikedRefresh::None;
             self.dispatch(ClientRequest::GetContext(ContextId::Tracks(
                 USER_LIKED_TRACKS_ID.clone(),
             )));
@@ -202,10 +234,15 @@ impl<'a> RequestDispatcher<'a> {
         match completed.response {
             Response::Done => {}
             Response::CurrentPlayback(playback) => {
-                let changed = state
-                    .player
-                    .write()
-                    .apply_playback(playback.map(|p| *p), self.scheduled_playback != Some(id));
+                // A read already in flight at the time of a write conflict can't resolve it.
+                let reconcile = self
+                    .reconcile_after
+                    .take_if(|at| completed.started >= *at)
+                    .is_some();
+                let changed = state.player.write().apply_playback(
+                    playback.map(|p| *p),
+                    reconcile || self.scheduled_playback != Some(id),
+                );
                 if changed {
                     let client = self.client.clone();
                     let state = state.clone();
@@ -220,8 +257,19 @@ impl<'a> RequestDispatcher<'a> {
                     return Ok(());
                 }
             }
-            Response::PlayerUpdated(playback) => {
-                state.player.write().buffered_playback = playback;
+            Response::PlayerUpdated {
+                before,
+                after,
+                wrote_volume,
+            } => {
+                let conflict =
+                    state
+                        .player
+                        .write()
+                        .apply_player_update(before, after, wrote_volume);
+                if conflict || self.reconcile_after.is_some() {
+                    self.reconcile_after = Some(Instant::now());
+                }
                 state.playback_changed.notify_one();
             }
             Response::RefreshPlayback(result) => {
@@ -336,7 +384,7 @@ impl<'a> RequestDispatcher<'a> {
                 self.contexts.remove(&uri);
                 let mut data = state.data.write();
                 if let Some((tracks, file)) = saved_tracks {
-                    if self.refresh_liked {
+                    if self.refresh_liked == LikedRefresh::Invalidated {
                         return Ok(());
                     }
                     file.persist(
@@ -367,7 +415,7 @@ impl<'a> RequestDispatcher<'a> {
                 if matches!(*item, Item::Track(_))
                     && self.contexts.contains_key(USER_LIKED_TRACKS_URI)
                 {
-                    self.refresh_liked = true;
+                    self.refresh_liked = LikedRefresh::Invalidated;
                 }
                 state.data.write().user_data.add(*item);
             }
@@ -375,7 +423,7 @@ impl<'a> RequestDispatcher<'a> {
                 if matches!(item, ItemId::Track(_))
                     && self.contexts.contains_key(USER_LIKED_TRACKS_URI)
                 {
-                    self.refresh_liked = true;
+                    self.refresh_liked = LikedRefresh::Invalidated;
                 }
                 state.data.write().user_data.remove(&item);
             }
@@ -390,7 +438,7 @@ impl<'a> RequestDispatcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::tests::{local_playback, mock_app, playlist_response};
+    use crate::client::tests::{expect_request, local_playback, mock_app, playlist_response};
     use crate::client::PlayerRequest;
     use crate::state::{PlaylistId, TrackId};
     use wiremock::{
@@ -416,7 +464,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn player_command_uses_its_snapshot_and_publishes_only_on_completion() {
+    async fn player_command_uses_its_snapshot_without_restoring_a_cleared_buffer() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/v1/me/player/pause"))
@@ -438,15 +486,114 @@ mod tests {
         let (id, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
         assert!(state.player.read().buffered_playback.is_none());
         dispatcher.apply(id, result.unwrap()).unwrap();
-        assert!(
-            !state
+        assert!(state.player.read().buffered_playback.is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_volume_only_updates_the_original_devices_volume() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player/volume"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let mut playback = local_playback();
+        state
+            .player
+            .write()
+            .apply_playback(Some(playback.clone()), true);
+        let request = ClientRequest::player(&state, PlayerRequest::Volume(25)).unwrap();
+        playback.is_playing = false;
+        playback.shuffle_state = true;
+        for (device, volume, expected) in [("local", 50, 25), ("local", 80, 80), ("phone", 50, 50)]
+        {
+            playback.device.id = Some(device.into());
+            playback.device.volume_percent = Some(volume);
+            state
                 .player
-                .read()
-                .buffered_playback
-                .as_ref()
-                .unwrap()
-                .is_playing
-        );
+                .write()
+                .apply_playback(Some(playback.clone()), true);
+            dispatcher.execute(request.clone()).await.unwrap();
+            let current = state.player.read().current_playback().unwrap();
+            assert_eq!(current.device.id, playback.device.id);
+            assert_eq!(current.device.volume_percent, Some(expected));
+            assert!(!current.is_playing);
+            assert!(current.shuffle_state);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_reconciles_conflicting_volume_commands() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player/volume"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(6)
+            .mount(&server)
+            .await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        for (first, expected) in [
+            (PlayerRequest::Volume(25), 80),
+            (PlayerRequest::Volume(25), 50),
+            (PlayerRequest::ToggleMute, 25),
+        ] {
+            state
+                .player
+                .write()
+                .apply_playback(Some(local_playback()), true);
+            let requests = [first, PlayerRequest::Volume(expected)]
+                .map(|command| ClientRequest::player(&state, command).unwrap());
+            for request in requests {
+                dispatcher.execute(request).await.unwrap();
+            }
+
+            let mut playback = local_playback();
+            playback.device.volume_percent = Some(u32::from(expected));
+            if expected == 80 {
+                expect_request(
+                    &server,
+                    "GET",
+                    "/v1/me/player",
+                    ResponseTemplate::new(200).set_body_json(&playback),
+                )
+                .await;
+                let old = dispatcher.spawn_request(ClientRequest::GetCurrentPlayback);
+                dispatcher.scheduled_playback = Some(old);
+                let (_, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
+                expect_request(
+                    &server,
+                    "PUT",
+                    "/v1/me/player/pause",
+                    ResponseTemplate::new(204),
+                )
+                .await;
+                dispatcher
+                    .execute(ClientRequest::player(&state, PlayerRequest::Pause).unwrap())
+                    .await
+                    .unwrap();
+                dispatcher.apply(old, result.unwrap()).unwrap();
+                assert!(!state.player.read().current_playback().unwrap().is_playing);
+                playback.is_playing = false;
+            }
+            expect_request(
+                &server,
+                "GET",
+                "/v1/me/player",
+                ResponseTemplate::new(200).set_body_json(playback),
+            )
+            .await;
+            dispatcher.scheduled_playback =
+                Some(dispatcher.spawn_request(ClientRequest::GetCurrentPlayback));
+            dispatcher.complete_next().await.unwrap();
+            let player = state.player.read();
+            let current = player.buffered_playback.as_ref().unwrap();
+            assert_eq!(current.volume, Some(u32::from(expected)));
+            assert_eq!(current.mute_state, None);
+        }
     }
 
     #[tokio::test]
@@ -611,6 +758,102 @@ mod tests {
             .caches
             .context
             .contains_key(&playlist.uri()));
+    }
+
+    #[tokio::test]
+    async fn reset_reloads_displayed_tracks_even_before_the_page_watcher_runs() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me/top/tracks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&playlist_response()["items"]))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let id = ContextId::Tracks(crate::state::USER_TOP_TRACKS_ID.clone());
+        dispatcher.dispatch(ClientRequest::GetContext(id.clone()));
+        let (old, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
+        for page_id in [None, Some(id.clone())] {
+            state.ui.lock().new_page(PageState::Context {
+                id: page_id,
+                context_page_type: ContextPageType::Browsing(id.clone()),
+                state: None,
+            });
+            dispatcher.reset_caches();
+            dispatcher.complete_next().await.unwrap();
+            assert!(state.data.read().caches.context.contains_key(&id.uri()));
+        }
+        state.data.write().caches.context.remove(&id.uri());
+        dispatcher.apply(old, result.unwrap()).unwrap();
+        assert!(!state.data.read().caches.context.contains_key(&id.uri()));
+    }
+
+    #[tokio::test]
+    async fn liked_read_survives_a_failed_follow_up_but_not_an_intervening_edit() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let cache = &crate::config::get_config().cache_folder;
+        std::fs::create_dir_all(cache).unwrap();
+        let mut page = playlist_response()["items"].clone();
+        let mut track = serde_json::to_value(local_playback()).unwrap()["item"].clone();
+        track["id"] = "liked".into();
+        page["items"] = serde_json::json!([{"track": track, "added_at": "2025-01-01T00:00:00Z"}]);
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let request = ClientRequest::GetContext(ContextId::Tracks(USER_LIKED_TRACKS_ID.clone()));
+        let id = TrackId::from_id("liked").unwrap();
+        expect_request(
+            &server,
+            "GET",
+            "/v1/me/tracks",
+            ResponseTemplate::new(200).set_body_json(&page),
+        )
+        .await;
+        expect_request(&server, "GET", "/v1/me/tracks", ResponseTemplate::new(500)).await;
+        dispatcher.dispatch(request.clone());
+        dispatcher.dispatch(request.clone());
+        dispatcher.complete_next().await.unwrap();
+        assert!(dispatcher.complete_next().await.is_err());
+        assert!(state
+            .data
+            .read()
+            .user_data
+            .saved_tracks
+            .contains_key(&id.uri()));
+        assert!(state
+            .data
+            .read()
+            .caches
+            .context
+            .contains_key(USER_LIKED_TRACKS_URI));
+        let on_disk = || crate::state::UserData::new_from_file_caches(cache).saved_tracks;
+        assert!(on_disk().contains_key(&id.uri()));
+
+        page["items"][0]["track"]["id"] = "stale".into();
+        expect_request(
+            &server,
+            "GET",
+            "/v1/me/tracks",
+            ResponseTemplate::new(200).set_body_json(&page),
+        )
+        .await;
+        dispatcher.dispatch(request.clone());
+        let (old, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
+        expect_request(
+            &server,
+            "DELETE",
+            "/v1/me/library",
+            ResponseTemplate::new(204),
+        )
+        .await;
+        dispatcher
+            .execute(ClientRequest::DeleteFromLibrary(ItemId::Track(id.clone())))
+            .await
+            .unwrap();
+        dispatcher.dispatch(request);
+        dispatcher.apply(old, result.unwrap()).unwrap();
+        assert!(state.data.read().user_data.saved_tracks.is_empty());
+        assert!(on_disk().contains_key(&id.uri()));
     }
 
     #[tokio::test]

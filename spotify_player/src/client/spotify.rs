@@ -50,8 +50,15 @@ impl Spotify {
         }
     }
 
-    pub async fn set_session(&self, session: Session) {
-        *self.session.lock().await = Some(session);
+    /// Return the retired device ID, even if its session has already become invalid.
+    pub async fn set_session(&self, session: Session) -> Option<String> {
+        let mut current = self.session.lock().await;
+        let retired = current
+            .as_ref()
+            .filter(|old| old.device_id() != session.device_id())
+            .map(|old| old.device_id().to_string());
+        *current = Some(session);
+        retired
     }
 
     pub async fn session(&self) -> Session {
