@@ -440,7 +440,7 @@ Press `?` or `C-h` to open the shortcut help page (default for `OpenCommandHelp`
 **Tips**:
 
 - Use the `Search` command to search in the shortcut help page and other pages.
-- `RefreshPlayback` manually updates playback status.
+- `RefreshPlayback` requests playback status immediately. Playback commands and streaming events share a background refresh scheduled one second after the first change.
 - `RestartIntegratedClient` is useful for switching audio devices without restarting the app.
 
 List of supported commands:

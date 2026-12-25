@@ -8,10 +8,9 @@ use crate::{
     auth::AuthConfig,
     state::{
         store_data_into_file_cache, Album, AlbumId, Artist, ArtistId, Category, Context, ContextId,
-        Device, FileCacheKey, Item, ItemId, Playback, PlaybackMetadata, Playlist,
-        PlaylistFolderItem, PlaylistId, SearchResults, SharedState, Show, ShowId, Track, TrackId,
-        UserId, TTL_CACHE_DURATION, USER_LIKED_TRACKS_URI, USER_RECENTLY_PLAYED_TRACKS_URI,
-        USER_TOP_TRACKS_URI,
+        Device, FileCacheKey, Item, ItemId, Playback, PlaybackMetadata, Playlist, PlaylistId,
+        SearchResults, SharedState, Show, ShowId, Track, TrackId, UserId, TTL_CACHE_DURATION,
+        USER_LIKED_TRACKS_URI, USER_RECENTLY_PLAYED_TRACKS_URI, USER_TOP_TRACKS_URI,
     },
 };
 
@@ -178,7 +177,7 @@ impl AppClient {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
 
-                    if let Err(err) = client.retrieve_current_playback(&state, false).await {
+                    if let Err(err) = client.retrieve_current_playback(&state).await {
                         tracing::error!("Failed to retrieve current playback: {err:#}");
                         return;
                     }
@@ -220,7 +219,7 @@ impl AppClient {
                             }
                             // upon new connection, reset the buffered playback
                             state.player.write().buffered_playback = None;
-                            client.update_playback_non_blocking(&state);
+                            state.playback_changed.notify_one();
                             break;
                         }
                     }
@@ -321,33 +320,35 @@ impl AppClient {
         }
     }
 
-    /// Run a player command and keep the application's buffered playback in sync.
-    pub(crate) async fn handle_player_request_with_state(
+    async fn execute_player_command(
         &self,
-        state: &SharedState,
         request: PlayerRequest,
         playback: Option<PlaybackMetadata>,
-    ) -> Result<()> {
+        #[cfg(feature = "streaming")] streaming: bool,
+    ) -> Result<ClientResponse> {
         #[cfg(feature = "streaming")]
         let action = InactiveDeviceAction::from_request(
             &request,
             playback.as_ref().is_some_and(|p| p.is_playing),
         )
-        .filter(|_| state.is_streaming_enabled());
+        .filter(|_| streaming);
 
         #[cfg(not(feature = "streaming"))]
         let target = playback.clone();
         #[cfg(feature = "streaming")]
         let target = if let (None, Some(action)) = (&playback, action) {
-            match self.recover_playback(state, action, None).await? {
-                RecoveryOutcome::Transferred => return Ok(()),
+            match self.recover_playback(action, None).await? {
+                RecoveryOutcome::Transferred(result) => {
+                    return Ok(ClientResponse::RefreshPlayback(result))
+                }
                 RecoveryOutcome::Active => {
                     // Artwork and notification failures must not block playback commands.
                     let current = self.current_playback2().await?;
-                    if current.is_none() {
-                        self.update_playback_non_blocking(state);
-                    }
-                    current.as_ref().map(PlaybackMetadata::from_playback)
+                    let target = current.as_ref().map(PlaybackMetadata::from_playback);
+                    return Ok(match self.handle_player_request(request, target).await {
+                        Ok(updated) => ClientResponse::PlayerUpdated(updated),
+                        Err(err) => ClientResponse::RefreshPlayback(Err(err)),
+                    });
                 }
                 RecoveryOutcome::Unavailable => None,
             }
@@ -356,44 +357,30 @@ impl AppClient {
         };
 
         let explicit_transfer = matches!(request, PlayerRequest::TransferPlayback(..));
-        let err = match self.handle_player_request(request, target).await {
-            Ok(updated) => {
-                state.player.write().buffered_playback = updated;
-                self.update_playback_non_blocking(state);
-                return Ok(());
+        match self.handle_player_request(request, target).await {
+            Ok(updated) => Ok(ClientResponse::PlayerUpdated(updated)),
+            Err(error) if is_not_found_error(&error) => {
+                let Some(stale) = playback else {
+                    return Err(error);
+                };
+                // A failed explicit transfer says nothing about the buffered device.
+                if explicit_transfer {
+                    return Ok(ClientResponse::RefreshPlayback(Err(error)));
+                }
+                Ok(ClientResponse::PlaybackNotFound {
+                    stale,
+                    error,
+                    #[cfg(feature = "streaming")]
+                    action,
+                })
             }
-            Err(err) if playback.is_some() && is_not_found_error(&err) => err,
-            Err(err) => return Err(err),
-        };
-
-        // A failed explicit transfer says nothing about the currently buffered device.
-        if !explicit_transfer {
-            let mut player = state.player.write();
-            if player.buffered_playback != playback {
-                return Err(err);
-            }
-            // A refresh otherwise preserves stale flags for the same track and device.
-            player.buffered_playback = None;
+            Err(err) => Err(err),
         }
-
-        #[cfg(feature = "streaming")]
-        if let Some(action) = action {
-            if self
-                .recover_playback(state, action, playback.as_ref())
-                .await?
-                == RecoveryOutcome::Transferred
-            {
-                return Ok(());
-            }
-        }
-        self.update_playback_non_blocking(state);
-        Err(err)
     }
 
     #[cfg(feature = "streaming")]
     async fn recover_playback(
         &self,
-        state: &SharedState,
         action: InactiveDeviceAction,
         stale: Option<&PlaybackMetadata>,
     ) -> Result<RecoveryOutcome> {
@@ -419,22 +406,17 @@ impl AppClient {
 
         // Transfer paused for skips so the current track does not play briefly.
         let play = action == InactiveDeviceAction::Play;
-        if let Err(err) = self.transfer_playback(&id, Some(play)).await {
-            if stale.is_some() {
-                self.update_playback_non_blocking(state);
-            }
-            return Err(err.into());
-        }
+        self.transfer_playback(&id, Some(play)).await?;
         let result = match action {
             InactiveDeviceAction::Play => Ok(()),
             InactiveDeviceAction::Next => self.next_track(Some(&id)).await,
             InactiveDeviceAction::Previous => self.previous_track(Some(&id)).await,
         };
         // The device changed even if the follow-up skip failed.
-        self.update_playback_non_blocking(state);
-        result?;
-        tracing::info!(device_id = %id, ?action, "Recovered playback on inactive integrated device");
-        Ok(RecoveryOutcome::Transferred)
+        if result.is_ok() {
+            tracing::info!(device_id = %id, ?action, "Recovered playback on inactive integrated device");
+        }
+        Ok(RecoveryOutcome::Transferred(result.map_err(Into::into)))
     }
 
     /// Handle a player request, return a new playback metadata on success
@@ -546,11 +528,7 @@ impl AppClient {
         Ok(Some(playback))
     }
 
-    async fn handle_request(
-        &self,
-        state: &SharedState,
-        request: ClientRequest,
-    ) -> Result<ClientResponse> {
+    async fn handle_request(&self, request: ClientRequest) -> Result<ClientResponse> {
         use ClientResponse as Response;
         Ok(match request {
             ClientRequest::GetBrowseCategories => {
@@ -563,58 +541,35 @@ impl AppClient {
             ClientRequest::GetLyrics { track_id } => {
                 Response::Lyrics(track_id.uri(), self.lyrics(track_id).await?)
             }
-            #[cfg(feature = "streaming")]
-            ClientRequest::RestartIntegratedClient => {
-                self.new_session(Some(state), false).await?;
-                Response::SessionRestarted
-            }
             ClientRequest::GetCurrentUser => {
                 Response::CurrentUser(Box::new(self.current_user().await?))
             }
-            ClientRequest::Player(request) => {
-                let playback = state.player.read().buffered_playback.clone();
-                self.handle_player_request_with_state(state, request, playback)
-                    .await?;
-                Response::Done
+            ClientRequest::Player {
+                command,
+                playback,
+                #[cfg(feature = "streaming")]
+                streaming,
+            } => {
+                self.execute_player_command(
+                    command,
+                    playback,
+                    #[cfg(feature = "streaming")]
+                    streaming,
+                )
+                .await?
             }
             ClientRequest::GetCurrentPlayback => {
-                self.retrieve_current_playback(state, true).await?;
-                Response::Done
+                Response::CurrentPlayback(self.current_playback2().await?.map(Box::new))
             }
-            ClientRequest::GetDevices => {
-                #[allow(unused_mut)]
-                let mut devices: Vec<Device> = self
-                    .available_devices()
+            ClientRequest::GetDevices => Response::Devices(
+                self.available_devices()
                     .await?
                     .into_iter()
                     .filter_map(Device::try_from_device)
-                    .collect();
-
-                #[cfg(feature = "streaming")]
-                if state.is_streaming_enabled() {
-                    self.ensure_integrated_device(&mut devices).await;
-                }
-
-                Response::Devices(devices)
-            }
+                    .collect(),
+            ),
             ClientRequest::GetUserPlaylists => {
-                let playlists = self.current_user_playlists().await?;
-                let node = state.data.read().user_data.playlist_folder_node.clone();
-                let playlists = if let Some(node) = node.filter(|n| !n.children.is_empty()) {
-                    crate::playlist_folders::structurize(playlists, &node.children)
-                } else {
-                    playlists
-                        .into_iter()
-                        .map(PlaylistFolderItem::Playlist)
-                        .collect()
-                };
-                store_data_into_file_cache(
-                    FileCacheKey::Playlists,
-                    &config::get_config().cache_folder,
-                    &playlists,
-                )
-                .context("store user's playlists into the cache folder")?;
-                Response::UserPlaylists(playlists)
+                Response::UserPlaylists(self.current_user_playlists().await?)
             }
             ClientRequest::GetUserFollowedArtists => {
                 let artists = self.current_user_followed_artists().await?;
@@ -695,19 +650,13 @@ impl AppClient {
                 .await?
             }
             ClientRequest::CreatePlaylist {
+                user_id,
                 playlist_name,
                 public,
                 collab,
                 desc,
             } => {
-                let cached_id = state
-                    .data
-                    .read()
-                    .user_data
-                    .user
-                    .as_ref()
-                    .map(|u| u.id.clone());
-                let user_id = match cached_id {
+                let user_id = match user_id {
                     Some(id) => id,
                     None => {
                         self.current_user()
@@ -806,22 +755,6 @@ impl AppClient {
     /// Get user available devices
     pub async fn available_devices(&self) -> Result<Vec<rspotify::model::Device>> {
         Ok(self.device().await?)
-    }
-
-    /// After handling a request changing the player's playback,
-    /// update the playback state **in a non-blocking manner**.
-    pub fn update_playback_non_blocking(&self, state: &SharedState) {
-        // Q: Why do we need more than one request to update the playback?
-        // A: It might take a while for Spotify server to reflect the new change,
-        // making additional requests can help ensure that the playback state is always up-to-date.
-        let client = self.clone();
-        let state = state.clone();
-        tokio::task::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            let _ = client.retrieve_current_playback(&state, false).await;
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let _ = client.retrieve_current_playback(&state, false).await;
-        });
     }
 
     /// Get Spotify's available browse categories
@@ -1608,67 +1541,12 @@ impl AppClient {
     }
 
     /// Retrieve the latest playback state
-    pub async fn retrieve_current_playback(
-        &self,
-        state: &SharedState,
-        reset_buffered_playback: bool,
-    ) -> Result<()> {
-        let new_playback = {
-            // update the playback state
-            let playback = self.current_playback2().await?;
-            let mut player = state.player.write();
-
-            let prev_item = player.currently_playing();
-
-            let prev_name = match prev_item {
-                Some(rspotify::model::PlayableItem::Track(track)) => track.name.clone(),
-                Some(rspotify::model::PlayableItem::Episode(episode)) => episode.name.clone(),
-                Some(rspotify::model::PlayableItem::Unknown(_)) | None => String::new(),
-            };
-
-            player.playback = playback;
-            player.playback_last_updated_time = Some(std::time::Instant::now());
-
-            let curr_item = player.currently_playing();
-
-            let curr_name = match curr_item {
-                Some(rspotify::model::PlayableItem::Track(track)) => track.name.clone(),
-                Some(rspotify::model::PlayableItem::Episode(episode)) => episode.name.clone(),
-                Some(rspotify::model::PlayableItem::Unknown(_)) | None => String::new(),
-            };
-
-            let new_playback = prev_name != curr_name && !curr_name.is_empty();
-            // check if we need to update the buffered playback
-            let needs_update = match (&player.buffered_playback, &player.playback) {
-                (Some(bp), Some(p)) => bp.device_id != p.device.id || new_playback,
-                (None, None) => false,
-                _ => true,
-            };
-
-            if reset_buffered_playback || needs_update {
-                player.buffered_playback = player.playback.as_ref().map(|p| {
-                    let mut playback = PlaybackMetadata::from_playback(p);
-
-                    // handle additional data from the previous buffered state
-                    // that is not available in a standard Spotify playback's state
-                    if let Some(bp) = &player.buffered_playback {
-                        if let Some(volume) = bp.mute_state {
-                            playback.volume = Some(volume);
-                        }
-                        playback.mute_state = bp.mute_state;
-                    }
-                    playback
-                });
-            }
-
-            new_playback
-        };
-
-        if !new_playback {
-            return Ok(());
+    async fn retrieve_current_playback(&self, state: &SharedState) -> Result<()> {
+        let playback = self.current_playback2().await?;
+        let changed = state.player.write().apply_playback(playback, false);
+        if changed {
+            self.handle_new_playback_event(state).await?;
         }
-        self.handle_new_playback_event(state).await?;
-
         Ok(())
     }
 
@@ -2017,9 +1895,9 @@ impl InactiveDeviceAction {
 }
 
 #[cfg(feature = "streaming")]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum RecoveryOutcome {
-    Transferred,
+    Transferred(Result<()>),
     Active,
     Unavailable,
 }
@@ -2104,7 +1982,7 @@ mod tests {
         use RecoveryOutcome::{Active, Unavailable};
 
         let server = MockServer::start().await;
-        let (client, state, id) = mock_player(&server).await;
+        let (client, _, id) = mock_player(&server).await;
         let local = sample_device(Some(&id), false);
         let phone = sample_device(Some("phone"), true);
         for (devices, expected) in [
@@ -2121,10 +1999,13 @@ mod tests {
         ] {
             let _devices = mock_devices(&devices).mount_as_scoped(&server).await;
             let outcome = client
-                .recover_playback(&state, InactiveDeviceAction::Play, None)
+                .recover_playback(InactiveDeviceAction::Play, None)
                 .await
                 .unwrap();
-            assert_eq!(outcome, expected);
+            assert!(matches!(
+                (outcome, expected),
+                (Active, Active) | (Unavailable, Unavailable)
+            ));
         }
     }
 
@@ -2216,6 +2097,7 @@ mod tests {
         expect_request(&server, "POST", "/v1/me/playlists", created).await;
 
         let request = ClientRequest::CreatePlaylist {
+            user_id: None,
             playlist_name: "mix".into(),
             public: false,
             collab: false,
@@ -2580,8 +2462,8 @@ mod tests {
                     .await;
             }
 
-            client
-                .handle_player_request_with_state(&state, request, None)
+            RequestDispatcher::new(&client, &state)
+                .execute(ClientRequest::player(&state, request).unwrap())
                 .await
                 .unwrap();
             let requests = server.received_requests().await.unwrap();
@@ -2593,6 +2475,8 @@ mod tests {
     #[cfg(feature = "streaming")]
     #[tokio::test]
     async fn failed_skip_refreshes_playback_only_after_transfer() {
+        use futures::FutureExt;
+
         for (status, transferred) in [(204, true), (500, false)] {
             let server = MockServer::start().await;
             let (client, state, _) = inactive_player(&server).await;
@@ -2608,25 +2492,15 @@ mod tests {
                 .expect(u64::from(transferred))
                 .mount(&server)
                 .await;
-            let refresh = Mock::given(method("GET"))
-                .and(path("/v1/me/player"))
-                .respond_with(ResponseTemplate::new(204))
-                .expect(u64::from(transferred))
-                .mount_as_scoped(&server)
-                .await;
-            let err = client
-                .handle_player_request_with_state(&state, PlayerRequest::NextTrack, None)
+            let err = RequestDispatcher::new(&client, &state)
+                .execute(ClientRequest::player(&state, PlayerRequest::NextTrack).unwrap())
                 .await
                 .unwrap_err();
             assert!(err.is::<rspotify::ClientError>());
-            if transferred {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    refresh.wait_until_satisfied(),
-                )
-                .await
-                .unwrap();
-            }
+            assert_eq!(
+                state.playback_changed.notified().now_or_never().is_some(),
+                transferred
+            );
         }
     }
 
@@ -2659,24 +2533,16 @@ mod tests {
             .await;
 
         state.player.write().buffered_playback = Some(playback.clone());
-        client
-            .handle_player_request_with_state(
-                &state,
-                PlayerRequest::NextTrack,
-                Some(playback.clone()),
-            )
-            .await
-            .unwrap_err();
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let request = ClientRequest::player(&state, PlayerRequest::NextTrack).unwrap();
+        dispatcher.execute(request.clone()).await.unwrap_err();
         assert!(state.player.read().buffered_playback.is_none());
 
         // A different request refreshed the buffer while the failed request was in flight.
         let mut newer = playback.clone();
         newer.is_playing = false;
         state.player.write().buffered_playback = Some(newer.clone());
-        let err = client
-            .handle_player_request_with_state(&state, PlayerRequest::NextTrack, Some(playback))
-            .await
-            .unwrap_err();
+        let err = dispatcher.execute(request).await.unwrap_err();
         assert!(is_not_found_error(&err));
         assert_eq!(state.player.read().buffered_playback, Some(newer));
     }

@@ -160,8 +160,9 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
     tokio::task::spawn({
         let client = client.clone();
         let state = state.clone();
+        let client_pub = client_pub.clone();
         async move {
-            cli::start_socket(&client, Some(&state), None).await;
+            cli::start_socket(&client, Some((&state, &client_pub)), None).await;
         }
     });
 

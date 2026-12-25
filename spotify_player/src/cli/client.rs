@@ -13,11 +13,11 @@ use tracing::Instrument;
 
 use crate::{
     cli::Request,
-    client::{AppClient, PlayerRequest},
+    client::{AppClient, ClientRequest, PlayerAction, PlayerRequest},
     config::{self, get_cache_folder_path},
     state::{
-        AlbumId, ArtistId, Context, ContextId, Id, PlayableId, Playback, PlaybackMetadata,
-        PlaylistId, SharedState, TrackId,
+        AlbumId, ArtistId, Context, ContextId, Id, PlayableId, Playback, PlayerState, PlaylistId,
+        SharedState, TrackId,
     },
 };
 use rspotify::{
@@ -30,9 +30,11 @@ use super::{
     Response, Serialize, MAX_REQUEST_SIZE,
 };
 
+type RunningApp<'a> = (&'a SharedState, &'a flume::Sender<ClientRequest>);
+
 pub async fn start_socket(
     client: &AppClient,
-    state: Option<&SharedState>,
+    app: Option<RunningApp<'_>>,
     socket: Option<tokio::net::UdpSocket>,
 ) {
     let socket = if let Some(s) = socket {
@@ -77,7 +79,7 @@ pub async fn start_socket(
                 let span = tracing::info_span!("socket_request", request = ?request, dest_addr = ?dest_addr);
 
                 async {
-                    let response = match handle_socket_request(client, state, request).await {
+                    let response = match handle_socket_request(client, app, request).await {
                         Err(err) => {
                             tracing::error!("Failed to handle socket request: {err:#}");
                             let msg = format!("Bad request: {err:#}");
@@ -131,16 +133,17 @@ async fn current_playback(
 
 async fn handle_socket_request(
     client: &AppClient,
-    state: Option<&SharedState>,
+    app: Option<RunningApp<'_>>,
     request: super::Request,
 ) -> Result<Vec<u8>> {
+    let state = app.map(|(state, _)| state);
     match request {
         Request::Get(GetRequest::Key(key)) => handle_get_key_request(client, state, key).await,
         Request::Get(GetRequest::Item(item_type, id_or_name)) => {
             handle_get_item_request(client, item_type, id_or_name).await
         }
         Request::Playback(command) => {
-            handle_playback_request(client, state, command).await?;
+            handle_playback_request(client, app, command).await?;
             Ok(Vec::new())
         }
         Request::Connect(data) => {
@@ -346,17 +349,10 @@ async fn handle_search_request(client: &AppClient, query: String) -> Result<Vec<
 
 async fn handle_playback_request(
     client: &AppClient,
-    state: Option<&SharedState>,
+    app: Option<RunningApp<'_>>,
     command: Command,
 ) -> Result<()> {
-    let playback = if let Some(state) = state {
-        state.player.read().buffered_playback.clone()
-    } else {
-        let playback = client.current_playback2().await?;
-        playback.as_ref().map(PlaybackMetadata::from_playback)
-    };
-
-    let player_request = match command {
+    let action = match command {
         Command::StartRadio(item_type, id_or_name) => {
             let sid = get_spotify_id(client, item_type, id_or_name).await?;
             let tracks = client.radio_tracks(sid.uri()).await?;
@@ -365,10 +361,11 @@ async fn handle_playback_request(
                 Playback::URIs(tracks.into_iter().map(|t| t.id.into()).collect(), None),
                 None,
             )
+            .into()
         }
         Command::StartLikedTracks { limit, random } => {
             // get a list of liked tracks' ids
-            let mut ids: Vec<PlayableId> = if let Some(state) = state {
+            let mut ids: Vec<PlayableId> = if let Some((state, _)) = app {
                 state
                     .data
                     .read()
@@ -393,7 +390,7 @@ async fn handle_playback_request(
 
             ids.truncate(limit);
 
-            PlayerRequest::StartPlayback(Playback::URIs(ids, None), None)
+            PlayerRequest::StartPlayback(Playback::URIs(ids, None), None).into()
         }
         Command::StartContext {
             context_type,
@@ -408,7 +405,7 @@ async fn handle_playback_request(
                 ItemId::Track(_) => unreachable!(),
             };
 
-            PlayerRequest::StartPlayback(Playback::Context(context_id, None), Some(shuffle))
+            PlayerRequest::StartPlayback(Playback::Context(context_id, None), Some(shuffle)).into()
         }
         Command::StartTrack(id_or_name) => {
             let ItemId::Track(id) = get_spotify_id(client, ItemType::Track, id_or_name).await?
@@ -417,66 +414,35 @@ async fn handle_playback_request(
             };
 
             let track = client.track(id).await?;
-            PlayerRequest::StartPlayback(Playback::URIs(vec![track.id.into()], None), None)
+            PlayerRequest::StartPlayback(Playback::URIs(vec![track.id.into()], None), None).into()
         }
-        Command::PlayPause => PlayerRequest::ResumePause,
-        Command::Play => PlayerRequest::Resume,
-        Command::Pause => PlayerRequest::Pause,
-        Command::Next => PlayerRequest::NextTrack,
-        Command::Previous => PlayerRequest::PreviousTrack,
-        Command::Shuffle => PlayerRequest::Shuffle,
-        Command::Repeat => PlayerRequest::Repeat,
-        Command::Volume { percent, is_offset } => {
-            let volume = playback
-                .as_ref()
-                .context("no active playback found!")?
-                .volume
-                .context("playback has no volume!")?;
-            let percent = if is_offset {
-                std::cmp::max(0, (volume as i8) + percent)
-            } else {
-                percent
-            };
-            PlayerRequest::Volume(percent.try_into()?)
-        }
-        Command::Seek(position_offset_ms) => {
-            // Playback's progress cannot be computed trivially without knowing the `playback` variable in
-            // the function scope is from the application's state (cached) or the `current_playback` API.
-            // Therefore, we need to make an additional API request to get the playback's progress.
-            let progress = client
-                .current_playback2()
-                .await?
-                .context("no active playback found!")?
-                .progress
-                .context("playback has no progress!")?;
-            PlayerRequest::SeekTrack(
-                progress + chrono::Duration::try_milliseconds(position_offset_ms).unwrap(),
-            )
-        }
+        Command::PlayPause => PlayerRequest::ResumePause.into(),
+        Command::Play => PlayerRequest::Resume.into(),
+        Command::Pause => PlayerRequest::Pause.into(),
+        Command::Next => PlayerRequest::NextTrack.into(),
+        Command::Previous => PlayerRequest::PreviousTrack.into(),
+        Command::Shuffle => PlayerRequest::Shuffle.into(),
+        Command::Repeat => PlayerRequest::Repeat.into(),
+        Command::Volume {
+            percent,
+            is_offset: true,
+        } => PlayerAction::ChangeVolume(i32::from(percent)),
+        Command::Volume {
+            percent,
+            is_offset: false,
+        } => PlayerRequest::Volume(percent.try_into()?).into(),
+        Command::Seek(offset) => PlayerAction::SeekBy(
+            chrono::Duration::try_milliseconds(offset).context("invalid seek offset")?,
+        ),
     };
 
-    if let Some(state) = state {
-        // A non-null application's state indicates there is a running application instance.
-        // To reduce the latency of the CLI command, the player request is handled asynchronously
-        // knowing that the application will outlive the asynchronous task.
-        tokio::task::spawn({
-            let client = client.clone();
-            let state = state.clone();
-            async move {
-                if let Err(err) = client
-                    .handle_player_request_with_state(&state, player_request, playback)
-                    .await
-                {
-                    tracing::warn!(
-                        "Failed to handle a player request for playback CLI command: {err:#}"
-                    );
-                }
-            }
-        });
+    if let Some((state, tx)) = app {
+        tx.send(ClientRequest::player(state, action)?)?;
     } else {
-        // Handles the player request synchronously
+        let mut player = PlayerState::default();
+        player.apply_playback(client.current_playback2().await?, true);
         client
-            .handle_player_request(player_request, playback)
+            .handle_player_request(action.resolve(&player)?, player.buffered_playback)
             .await?;
     }
     Ok(())

@@ -26,6 +26,44 @@ pub struct PlayerState {
 }
 
 impl PlayerState {
+    /// Apply a server snapshot and report whether to load metadata for a new item.
+    pub fn apply_playback(
+        &mut self,
+        playback: Option<rspotify::model::CurrentPlaybackContext>,
+        reset_buffer: bool,
+    ) -> bool {
+        fn name(playback: Option<&rspotify::model::CurrentPlaybackContext>) -> &str {
+            use rspotify::model::PlayableItem;
+            match playback.and_then(|p| p.item.as_ref()) {
+                Some(PlayableItem::Track(track)) => &track.name,
+                Some(PlayableItem::Episode(episode)) => &episode.name,
+                Some(PlayableItem::Unknown(_)) | None => "",
+            }
+        }
+
+        let current = name(playback.as_ref());
+        let changed = !current.is_empty() && current != name(self.playback.as_ref());
+        let device_changed = match (&self.buffered_playback, &playback) {
+            (Some(buffer), Some(snapshot)) => buffer.device_id != snapshot.device.id,
+            (None, None) => false,
+            _ => true,
+        };
+        if reset_buffer || changed || device_changed {
+            self.buffered_playback = playback.as_ref().map(|snapshot| {
+                let mut buffer = PlaybackMetadata::from_playback(snapshot);
+                // Spotify doesn't expose the volume to restore when unmuting.
+                if let Some(previous) = &self.buffered_playback {
+                    buffer.mute_state = previous.mute_state;
+                    buffer.volume = previous.mute_state.or(buffer.volume);
+                }
+                buffer
+            });
+        }
+        self.playback = playback;
+        self.playback_last_updated_time = Some(std::time::Instant::now());
+        changed
+    }
+
     /// Get the current playback
     ///
     /// # Note

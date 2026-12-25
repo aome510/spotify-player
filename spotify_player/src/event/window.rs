@@ -362,11 +362,14 @@ fn handle_command_for_track_table_window(
                 Some(context_id) => Playback::Context(context_id, None),
             };
 
-            client_pub.send(ClientRequest::Player(PlayerRequest::StartPlayback(
-                base_playback
-                    .uri_offset(uri, config::get_config().app_config.tracks_playback_limit),
-                None,
-            )))?;
+            client_pub.send(ClientRequest::player(
+                state,
+                PlayerRequest::StartPlayback(
+                    base_playback
+                        .uri_offset(uri, config::get_config().app_config.tracks_playback_limit),
+                    None,
+                ),
+            )?)?;
         }
         Command::ShowActionsOnSelectedItem => {
             let actions = command::construct_track_actions(selected_track, data);
@@ -423,10 +426,13 @@ pub fn handle_command_for_track_list_window(
             // Track lists are used for search results, so clear the Tracks context
             state.player.write().currently_playing_tracks_id = None;
 
-            client_pub.send(ClientRequest::Player(PlayerRequest::StartPlayback(
-                Playback::URIs(vec![tracks[id].id.clone().into()], None),
-                None,
-            )))?;
+            client_pub.send(ClientRequest::player(
+                state,
+                PlayerRequest::StartPlayback(
+                    Playback::URIs(vec![tracks[id].id.clone().into()], None),
+                    None,
+                ),
+            )?)?;
         }
         Command::ShowActionsOnSelectedItem => {
             let actions = command::construct_track_actions(tracks[id], data);
@@ -633,10 +639,13 @@ pub fn handle_command_for_episode_list_window(
             // Episodes don't have a Tracks context, so clear it
             state.player.write().currently_playing_tracks_id = None;
 
-            client_pub.send(ClientRequest::Player(PlayerRequest::StartPlayback(
-                Playback::URIs(vec![episodes[id].id.clone().into()], None),
-                None,
-            )))?;
+            client_pub.send(ClientRequest::player(
+                state,
+                PlayerRequest::StartPlayback(
+                    Playback::URIs(vec![episodes[id].id.clone().into()], None),
+                    None,
+                ),
+            )?)?;
         }
         Command::ShowActionsOnSelectedItem => {
             let actions = command::construct_episode_actions(episodes[id], data);
@@ -680,13 +689,16 @@ fn handle_command_for_episode_table_window(
             // Show context doesn't have a Tracks context, so clear it
             state.player.write().currently_playing_tracks_id = None;
 
-            client_pub.send(ClientRequest::Player(PlayerRequest::StartPlayback(
-                Playback::Context(
-                    ContextId::Show(show_id.clone_static()),
-                    Some(rspotify::model::Offset::Uri(uri)),
+            client_pub.send(ClientRequest::player(
+                state,
+                PlayerRequest::StartPlayback(
+                    Playback::Context(
+                        ContextId::Show(show_id.clone_static()),
+                        Some(rspotify::model::Offset::Uri(uri)),
+                    ),
+                    None,
                 ),
-                None,
-            )))?;
+            )?)?;
         }
         Command::ShowActionsOnSelectedItem => {
             let actions = command::construct_episode_actions(episodes[id], data);

@@ -290,7 +290,7 @@ pub async fn new_connection(
                             }
                             _ => {}
                         }
-                        client.update_playback_non_blocking(&state);
+                        state.playback_changed.notify_one();
 
                         // execute a player event hook command
                         if let Some(ref cmd) = configs.app_config.player_event_hook_command {

@@ -31,13 +31,23 @@ pub(super) async fn wait_for_reconnect(state: &SharedState, client: &super::AppC
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        interval.tick().await;
-        if client.spotify.session().await.is_invalid() {
-            tracing::info!("Client's current session is invalid, creating a new session...");
-            match client.new_session(Some(state), false).await {
-                Ok(()) => return,
-                Err(err) => tracing::error!("Failed to reconnect the client's session: {err:#}"),
-            }
+        #[cfg(feature = "streaming")]
+        let restart = tokio::select! {
+            () = state.restart_integrated_client.notified() => true,
+            _ = interval.tick() => false,
+        };
+        #[cfg(not(feature = "streaming"))]
+        let restart = {
+            interval.tick().await;
+            false
+        };
+        if !restart && !client.spotify.session().await.is_invalid() {
+            continue;
+        }
+        tracing::info!(restart, "Creating a new Spotify session");
+        match client.new_session(Some(state), false).await {
+            Ok(()) => return,
+            Err(err) => tracing::error!("Failed to reconnect the client's session: {err:#}"),
         }
     }
 }

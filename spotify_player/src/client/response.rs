@@ -1,22 +1,30 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use rspotify::model::{CurrentUserQueue, PrivateUser};
+use rspotify::model::{CurrentPlaybackContext, CurrentUserQueue, PrivateUser};
 
 use crate::state::{
-    Album, Artist, Category, Context, Device, Item, ItemId, Lyrics, Playlist, PlaylistFolderItem,
-    SearchResults, Show, Track, TrackId,
+    Album, Artist, Category, Context, Device, Item, ItemId, Lyrics, PlaybackMetadata, Playlist,
+    PlaylistFolderItem, SearchResults, Show, Track, TrackId,
 };
 
 pub(super) enum ClientResponse {
     Done,
-    #[cfg(feature = "streaming")]
-    SessionRestarted,
+    CurrentPlayback(Option<Box<CurrentPlaybackContext>>),
+    PlayerUpdated(Option<PlaybackMetadata>),
+    RefreshPlayback(Result<()>),
+    PlaybackNotFound {
+        stale: PlaybackMetadata,
+        error: anyhow::Error,
+        #[cfg(feature = "streaming")]
+        action: Option<super::InactiveDeviceAction>,
+    },
     CurrentUser(Box<PrivateUser>),
     Devices(Vec<Device>),
     BrowseCategories(Vec<Category>),
     BrowseCategoryPlaylists(String, Vec<Playlist>),
-    UserPlaylists(Vec<PlaylistFolderItem>),
+    UserPlaylists(Vec<Playlist>),
+    CachedPlaylists(Vec<PlaylistFolderItem>),
     UserSavedAlbums(Vec<Album>),
     UserSavedShows(Vec<Show>),
     UserFollowedArtists(Vec<Artist>),

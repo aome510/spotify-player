@@ -16,7 +16,12 @@ pub fn handle_key_sequence_for_popup(
             return handle_key_sequence_for_search_popup(key_sequence, client_pub, state, ui);
         }
         PopupState::PlaylistCreate { .. } => {
-            return handle_key_sequence_for_create_playlist_popup(key_sequence, client_pub, ui);
+            return handle_key_sequence_for_create_playlist_popup(
+                key_sequence,
+                client_pub,
+                state,
+                ui,
+            );
         }
         PopupState::ActionList(item, ..) => {
             return handle_key_sequence_for_action_list_popup(
@@ -293,19 +298,15 @@ pub fn handle_key_sequence_for_popup(
             )
         }
         PopupState::DeviceList(_) => {
-            let player = state.player.read();
+            let device_count = state.player.read().devices.len();
 
             handle_command_for_list_popup(
                 command,
                 ui,
-                player.devices.len(),
+                device_count,
                 |_, _| {},
                 |ui: &mut UIStateGuard, id: usize| -> Result<()> {
-                    let is_playing = player.playback.as_ref().is_some_and(|p| p.is_playing);
-                    client_pub.send(ClientRequest::Player(PlayerRequest::TransferPlayback(
-                        player.devices[id].id.clone(),
-                        is_playing,
-                    )))?;
+                    client_pub.send(ClientRequest::player(state, PlayerAction::TransferTo(id))?)?;
                     ui.popup = None;
                     Ok(())
                 },
@@ -320,6 +321,7 @@ pub fn handle_key_sequence_for_popup(
 fn handle_key_sequence_for_create_playlist_popup(
     key_sequence: &KeySequence,
     client_pub: &flume::Sender<ClientRequest>,
+    state: &SharedState,
     ui: &mut UIStateGuard,
 ) -> Result<bool> {
     let Some(PopupState::PlaylistCreate {
@@ -334,6 +336,13 @@ fn handle_key_sequence_for_create_playlist_popup(
         match &key_sequence.keys[0] {
             Key::None(crossterm::event::KeyCode::Enter) => {
                 client_pub.send(ClientRequest::CreatePlaylist {
+                    user_id: state
+                        .data
+                        .read()
+                        .user_data
+                        .user
+                        .as_ref()
+                        .map(|user| user.id.clone()),
                     playlist_name: name.get_text(),
                     public: false,
                     collab: false,

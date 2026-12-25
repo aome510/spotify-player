@@ -1,7 +1,5 @@
-use std::ops::Mul;
-
 use crate::{
-    client::{ClientRequest, PlayerRequest},
+    client::{ClientRequest, PlayerAction, PlayerRequest},
     command::{
         self, construct_artist_actions, Action, ActionContext, ActionTarget, Command,
         CommandOrAction,
@@ -69,47 +67,34 @@ fn handle_mouse_event(
 ) -> Result<()> {
     tracing::debug!("Handling mouse event: {event:?}");
 
-    let enable_scroll = config::get_config().app_config.enable_mouse_scroll_volume;
+    let configs = &config::get_config().app_config;
+    let enable_scroll = configs.enable_mouse_scroll_volume;
+    let step = i32::from(configs.volume_scroll_step);
 
     match event.kind {
         crossterm::event::MouseEventKind::ScrollUp if enable_scroll => {
-            let step = config::get_config().app_config.volume_scroll_step;
-            if let Some(ref playback) = state.player.read().buffered_playback {
-                if let Some(volume) = playback.volume {
-                    let new_volume = std::cmp::min(volume as u8 + step, 100);
-                    client_pub.send(ClientRequest::Player(PlayerRequest::Volume(new_volume)))?;
-                }
-            }
+            client_pub.send(ClientRequest::player(
+                state,
+                PlayerAction::ChangeVolume(step),
+            )?)?;
         }
         crossterm::event::MouseEventKind::ScrollDown if enable_scroll => {
-            let step = config::get_config().app_config.volume_scroll_step;
-            if let Some(ref playback) = state.player.read().buffered_playback {
-                if let Some(volume) = playback.volume {
-                    let new_volume = (volume as u8).saturating_sub(step);
-                    client_pub.send(ClientRequest::Player(PlayerRequest::Volume(new_volume)))?;
-                }
-            }
+            client_pub.send(ClientRequest::player(
+                state,
+                PlayerAction::ChangeVolume(-step),
+            )?)?;
         }
         // a left click event
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             let rect = state.ui.lock().playback_progress_bar_rect;
             if event.row == rect.y && event.column >= rect.x && event.column < rect.x + rect.width {
-                // calculate the seek position (in ms) based on the mouse click position,
-                // the progress bar's width and the track's duration (in ms)
-                let player = state.player.read();
-                let duration = match player.currently_playing() {
-                    Some(rspotify::model::PlayableItem::Track(track)) => Some(track.duration),
-                    Some(rspotify::model::PlayableItem::Episode(episode)) => Some(episode.duration),
-                    Some(rspotify::model::PlayableItem::Unknown(_)) | None => None,
-                };
-                if let Some(duration) = duration {
-                    let position_ms = (duration.num_milliseconds())
-                        * i64::from(event.column - rect.x)
-                        / i64::from(rect.width);
-                    client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
-                        chrono::Duration::try_milliseconds(position_ms).unwrap(),
-                    )))?;
-                }
+                client_pub.send(ClientRequest::player(
+                    state,
+                    PlayerAction::SeekAt {
+                        column: event.column - rect.x,
+                        width: rect.width,
+                    },
+                )?)?;
             }
         }
         _ => {}
@@ -582,60 +567,43 @@ fn handle_global_command(
             ui.is_running = false;
         }
         Command::NextTrack => {
-            client_pub.send(ClientRequest::Player(PlayerRequest::NextTrack))?;
+            client_pub.send(ClientRequest::player(state, PlayerRequest::NextTrack)?)?;
         }
         Command::PreviousTrack => {
-            client_pub.send(ClientRequest::Player(PlayerRequest::PreviousTrack))?;
+            client_pub.send(ClientRequest::player(state, PlayerRequest::PreviousTrack)?)?;
         }
         Command::ResumePause => {
-            client_pub.send(ClientRequest::Player(PlayerRequest::ResumePause))?;
+            client_pub.send(ClientRequest::player(state, PlayerRequest::ResumePause)?)?;
         }
         Command::Repeat => {
-            client_pub.send(ClientRequest::Player(PlayerRequest::Repeat))?;
+            client_pub.send(ClientRequest::player(state, PlayerRequest::Repeat)?)?;
         }
         Command::Shuffle => {
-            client_pub.send(ClientRequest::Player(PlayerRequest::Shuffle))?;
+            client_pub.send(ClientRequest::player(state, PlayerRequest::Shuffle)?)?;
         }
         Command::VolumeChange { offset } => {
-            if let Some(ref playback) = state.player.read().buffered_playback {
-                if let Some(volume) = playback.volume {
-                    let volume = std::cmp::min(volume as i32 + offset, 100_i32);
-                    client_pub.send(ClientRequest::Player(PlayerRequest::Volume(volume as u8)))?;
-                }
-            }
+            client_pub.send(ClientRequest::player(
+                state,
+                PlayerAction::ChangeVolume(offset),
+            )?)?;
         }
         Command::Mute => {
-            client_pub.send(ClientRequest::Player(PlayerRequest::ToggleMute))?;
+            client_pub.send(ClientRequest::player(state, PlayerRequest::ToggleMute)?)?;
         }
         Command::SeekStart => {
-            client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
-                chrono::TimeDelta::try_seconds(0).unwrap(),
-            )))?;
+            client_pub.send(ClientRequest::player(
+                state,
+                PlayerRequest::SeekTrack(chrono::Duration::zero()),
+            )?)?;
         }
-        Command::SeekForward { duration } => {
+        Command::SeekForward { duration } | Command::SeekBackward { duration } => {
             let repeats: u16 = count.unwrap_or(1) as u16;
-            if let Some(progress) = state.player.read().playback_progress() {
-                let duration = duration
-                    .unwrap_or(config::get_config().app_config.seek_duration_secs)
-                    .mul(repeats);
-                client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
-                    progress + chrono::Duration::try_seconds(i64::from(duration)).unwrap(),
-                )))?;
+            let seconds = duration.unwrap_or(config::get_config().app_config.seek_duration_secs);
+            let mut delta = chrono::Duration::seconds(i64::from(seconds) * i64::from(repeats));
+            if matches!(command, Command::SeekBackward { .. }) {
+                delta = -delta;
             }
-        }
-        Command::SeekBackward { duration } => {
-            let repeats: u16 = count.unwrap_or(1) as u16;
-            if let Some(progress) = state.player.read().playback_progress() {
-                let duration = duration
-                    .unwrap_or(config::get_config().app_config.seek_duration_secs)
-                    .mul(repeats);
-                client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
-                    std::cmp::max(
-                        chrono::Duration::zero(),
-                        progress - chrono::Duration::try_seconds(i64::from(duration)).unwrap(),
-                    ),
-                )))?;
-            }
+            client_pub.send(ClientRequest::player(state, PlayerAction::SeekBy(delta))?)?;
         }
         Command::OpenCommandHelp => {
             ui.new_page(PageState::CommandHelp { scroll_offset: 0 });
@@ -775,10 +743,13 @@ fn handle_global_command(
                         // Clear Tracks context when playing from clipboard link
                         state.player.write().currently_playing_tracks_id = None;
 
-                        client_pub.send(ClientRequest::Player(PlayerRequest::StartPlayback(
-                            Playback::URIs(vec![id.into()], None),
-                            None,
-                        )))?;
+                        client_pub.send(ClientRequest::player(
+                            state,
+                            PlayerRequest::StartPlayback(
+                                Playback::URIs(vec![id.into()], None),
+                                None,
+                            ),
+                        )?)?;
                     }
                     // for playlist/artist/album link, go to the corresponding context page
                     "playlist" => {
@@ -855,7 +826,7 @@ fn handle_global_command(
         }
         #[cfg(feature = "streaming")]
         Command::RestartIntegratedClient => {
-            client_pub.send(ClientRequest::RestartIntegratedClient)?;
+            state.restart_integrated_client.notify_one();
         }
         Command::FocusNextWindow => {
             if !ui.has_focused_popup() {

@@ -30,6 +30,11 @@ pub struct State {
 
     pub is_daemon: bool,
 
+    pub playback_changed: tokio::sync::Notify,
+
+    #[cfg(feature = "streaming")]
+    pub restart_integrated_client: tokio::sync::Notify,
+
     /// Shared FFT frequency-band data written by the audio sink and read by the UI.
     /// `Some` only when `enable_audio_visualization` is `true`; avoids allocating
     /// the mutex/state entirely when the feature is not in use.
@@ -56,6 +61,9 @@ impl State {
             player: RwLock::new(PlayerState::default()),
             data: RwLock::new(app_data),
             is_daemon,
+            playback_changed: tokio::sync::Notify::new(),
+            #[cfg(feature = "streaming")]
+            restart_integrated_client: tokio::sync::Notify::new(),
             #[cfg(feature = "streaming")]
             vis_bands: if configs.app_config.enable_audio_visualization {
                 Some(Arc::new(Mutex::new(
