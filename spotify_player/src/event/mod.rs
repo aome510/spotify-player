@@ -59,6 +59,19 @@ pub fn start_event_handler(state: &SharedState, client_pub: &flume::Sender<Clien
     }
 }
 
+fn send_relative(
+    state: &SharedState,
+    client_pub: &flume::Sender<ClientRequest>,
+    action: PlayerAction,
+) -> Result<()> {
+    // Missing playback metadata is expected; a disconnected request channel is not.
+    match ClientRequest::player(state, action) {
+        Ok(request) => client_pub.send(request)?,
+        Err(err) => tracing::debug!("Skipping unavailable playback control: {err:#}"),
+    }
+    Ok(())
+}
+
 // Handle a terminal mouse event
 fn handle_mouse_event(
     event: crossterm::event::MouseEvent,
@@ -73,33 +86,52 @@ fn handle_mouse_event(
 
     match event.kind {
         crossterm::event::MouseEventKind::ScrollUp if enable_scroll => {
-            client_pub.send(ClientRequest::player(
-                state,
-                PlayerAction::ChangeVolume(step),
-            )?)?;
+            send_relative(state, client_pub, PlayerAction::ChangeVolume(step))?;
         }
         crossterm::event::MouseEventKind::ScrollDown if enable_scroll => {
-            client_pub.send(ClientRequest::player(
-                state,
-                PlayerAction::ChangeVolume(-step),
-            )?)?;
+            send_relative(state, client_pub, PlayerAction::ChangeVolume(-step))?;
         }
         // a left click event
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             let rect = state.ui.lock().playback_progress_bar_rect;
             if event.row == rect.y && event.column >= rect.x && event.column < rect.x + rect.width {
-                client_pub.send(ClientRequest::player(
+                send_relative(
                     state,
+                    client_pub,
                     PlayerAction::SeekAt {
                         column: event.column - rect.x,
                         width: rect.width,
                     },
-                )?)?;
+                )?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unavailable_mouse_controls_skip_requests_but_report_send_failures() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    config::init_test_config();
+    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+    let (tx, rx) = flume::unbounded();
+    state.ui.lock().playback_progress_bar_rect = ratatui::layout::Rect::new(0, 0, 10, 1);
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 5,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(click, &tx, &state).unwrap();
+    let mut playback = crate::client::tests::local_playback();
+    playback.device.volume_percent = None;
+    state.player.write().apply_playback(Some(playback), true);
+    send_relative(&state, &tx, PlayerAction::ChangeVolume(5)).unwrap();
+    assert!(rx.is_empty());
+    drop(rx);
+    assert!(handle_mouse_event(click, &tx, &state).is_err());
 }
 
 #[cfg(test)]
@@ -579,14 +611,6 @@ fn handle_global_command(
     ui: &mut UIStateGuard,
     count: Option<usize>,
 ) -> Result<bool> {
-    let send_relative = |action: PlayerAction| -> Result<()> {
-        // An unavailable control still consumes the key sequence and its count.
-        match ClientRequest::player(state, action) {
-            Ok(request) => client_pub.send(request)?,
-            Err(err) => tracing::debug!("Skipping unavailable playback control: {err:#}"),
-        }
-        Ok(())
-    };
     match command {
         Command::Quit => {
             ui.is_running = false;
@@ -606,7 +630,9 @@ fn handle_global_command(
         Command::Shuffle => {
             client_pub.send(ClientRequest::player(state, PlayerRequest::Shuffle)?)?;
         }
-        Command::VolumeChange { offset } => send_relative(PlayerAction::ChangeVolume(offset))?,
+        Command::VolumeChange { offset } => {
+            send_relative(state, client_pub, PlayerAction::ChangeVolume(offset))?;
+        }
         Command::Mute => {
             client_pub.send(ClientRequest::player(state, PlayerRequest::ToggleMute)?)?;
         }
@@ -623,7 +649,7 @@ fn handle_global_command(
             if matches!(command, Command::SeekBackward { .. }) {
                 delta = -delta;
             }
-            send_relative(PlayerAction::SeekBy(delta))?;
+            send_relative(state, client_pub, PlayerAction::SeekBy(delta))?;
         }
         Command::OpenCommandHelp => {
             ui.new_page(PageState::CommandHelp { scroll_offset: 0 });

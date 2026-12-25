@@ -15,6 +15,15 @@ use crate::state::{
     USER_LIKED_TRACKS_ID, USER_LIKED_TRACKS_URI,
 };
 
+const PLAYBACK_REFRESH_DELAY: Duration = Duration::from_secs(1);
+
+async fn wait_for_playback_refresh(state: &SharedState) {
+    state.playback_changed.notified().await;
+    // Notify retains one more change while we wait or fetch. Start its delay only
+    // after the preceding fetch completes, outside the middleware's GET reuse window.
+    tokio::time::sleep(PLAYBACK_REFRESH_DELAY).await;
+}
+
 struct CompletedRequest {
     response: ClientResponse,
     started: Instant,
@@ -38,6 +47,7 @@ pub struct RequestDispatcher<'a> {
     liked_refresh: LikedRefresh,
     scheduled_playback: Option<Id>,
     reconcile_after: Option<Instant>,
+    closed: bool,
 }
 
 impl<'a> RequestDispatcher<'a> {
@@ -50,38 +60,31 @@ impl<'a> RequestDispatcher<'a> {
             liked_refresh: LikedRefresh::None,
             scheduled_playback: None,
             reconcile_after: None,
+            closed: false,
         }
     }
 
     pub async fn run(mut self, requests: flume::Receiver<ClientRequest>) {
         let mut reconnect = std::pin::pin!(handlers::wait_for_reconnect(self.state, self.client));
-        let mut delay = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
-        let mut pending = false;
-        let mut closed = false;
-        while !closed || !self.tasks.is_empty() {
+        let mut refresh = std::pin::pin!(wait_for_playback_refresh(self.state));
+        while !self.closed || !self.tasks.is_empty() {
             tokio::select! {
-                request = requests.recv_async(), if !closed => match request {
+                request = requests.recv_async(), if !self.closed => match request {
                     Ok(request) => self.dispatch(request),
-                    Err(_) => closed = true,
+                    Err(_) => self.closed = true,
                 },
-                () = self.state.playback_changed.notified(), if !closed => {
-                    // Give Spotify time to apply the change without postponing a pending refresh.
-                    if !pending {
-                        delay.as_mut().reset(Instant::now() + Duration::from_secs(1));
-                        pending = true;
-                    }
-                }
-                () = &mut delay, if pending && self.scheduled_playback.is_none() => {
-                    pending = false;
+                () = &mut refresh, if !self.closed && self.scheduled_playback.is_none() => {
                     self.scheduled_playback = Some(self.spawn_request(ClientRequest::GetCurrentPlayback));
+                    refresh.set(wait_for_playback_refresh(self.state));
                 }
                 result = self.complete_next(), if !self.tasks.is_empty() => {
                     if let Err(err) = result {
                         tracing::error!("Failed to handle client request: {err:#}");
                     }
                 }
-                () = &mut reconnect, if !closed => {
+                init = &mut reconnect, if !self.closed => {
                     self.reset_caches();
+                    self.client.start_playback_initialization(self.state, init);
                     reconnect.set(handlers::wait_for_reconnect(self.state, self.client));
                 }
             }
@@ -204,7 +207,8 @@ impl<'a> RequestDispatcher<'a> {
         if result.is_err() {
             self.contexts.retain(|_, owner| *owner != id);
         }
-        if self.liked_refresh != LikedRefresh::None
+        if !self.closed
+            && self.liked_refresh != LikedRefresh::None
             && !self.contexts.contains_key(USER_LIKED_TRACKS_URI)
         {
             self.liked_refresh = LikedRefresh::None;
@@ -231,7 +235,8 @@ impl<'a> RequestDispatcher<'a> {
         match completed.response {
             Response::Done => {}
             Response::CurrentPlayback(playback) => {
-                // A read already in flight at the time of a write conflict can't resolve it.
+                // A read started before Spotify had time to apply a conflicting write
+                // must not consume the pending reconciliation.
                 let reconcile = self
                     .reconcile_after
                     .take_if(|at| completed.started >= *at)
@@ -265,7 +270,7 @@ impl<'a> RequestDispatcher<'a> {
                         .write()
                         .apply_player_update(before, after, wrote_volume);
                 if conflict || self.reconcile_after.is_some() {
-                    self.reconcile_after = Some(Instant::now());
+                    self.reconcile_after = Some(Instant::now() + PLAYBACK_REFRESH_DELAY);
                 }
                 state.playback_changed.notify_one();
             }
@@ -379,8 +384,7 @@ impl<'a> RequestDispatcher<'a> {
                     return Ok(());
                 }
                 self.contexts.remove(&uri);
-                let mut data = state.data.write();
-                if let Some((tracks, file)) = saved_tracks {
+                let saved_tracks = if let Some((tracks, file)) = saved_tracks {
                     if self.liked_refresh == LikedRefresh::Invalidated {
                         return Ok(());
                     }
@@ -388,6 +392,12 @@ impl<'a> RequestDispatcher<'a> {
                         FileCacheKey::SavedTracks.path(&crate::config::get_config().cache_folder),
                     )
                     .context("store user's saved tracks into the cache folder")?;
+                    Some(tracks)
+                } else {
+                    None
+                };
+                let mut data = state.data.write();
+                if let Some(tracks) = saved_tracks {
                     data.user_data.saved_tracks = tracks;
                 }
                 data.caches
@@ -520,6 +530,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mute_is_only_preserved_on_the_same_device_with_zero_volume() {
+        let server = MockServer::start().await;
+        let (_, state) = mock_app(&server).await;
+        let mut player = state.player.write();
+        for (device, volume, muted) in [
+            ("local", Some(0), true),
+            ("local", None, false),
+            ("other", None, false),
+            ("other", Some(0), false),
+        ] {
+            let mut playback = local_playback();
+            player.apply_playback(Some(playback.clone()), true);
+            player.buffered_playback.as_mut().unwrap().mute_state = Some(50);
+            playback.device.id = Some(device.into());
+            playback.device.volume_percent = volume;
+            player.apply_playback(Some(playback), true);
+            let buffer = player.buffered_playback.as_ref().unwrap();
+            assert_eq!(buffer.mute_state, muted.then_some(50));
+            assert_eq!(buffer.volume, if muted { Some(50) } else { volume });
+        }
+    }
+
+    #[tokio::test]
     async fn scheduled_refresh_reconciles_conflicting_volume_commands() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
@@ -573,6 +606,34 @@ mod tests {
                 assert!(!state.player.read().current_playback().unwrap().is_playing);
                 playback.is_playing = false;
             }
+            if expected == 50 {
+                // The leading read may still return an intermediate volume.
+                let mut early = local_playback();
+                early.device.volume_percent = Some(40);
+                expect_request(
+                    &server,
+                    "GET",
+                    "/v1/me/player",
+                    ResponseTemplate::new(200).set_body_json(early),
+                )
+                .await;
+                dispatcher.scheduled_playback =
+                    Some(dispatcher.spawn_request(ClientRequest::GetCurrentPlayback));
+                dispatcher.complete_next().await.unwrap();
+                assert_eq!(
+                    state
+                        .player
+                        .read()
+                        .current_playback()
+                        .unwrap()
+                        .device
+                        .volume_percent,
+                    Some(25)
+                );
+            }
+            tokio::time::pause();
+            tokio::time::advance(PLAYBACK_REFRESH_DELAY).await;
+            tokio::time::resume();
             expect_request(
                 &server,
                 "GET",
@@ -610,12 +671,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduled_playback_refreshes_share_a_deadline_but_manual_refresh_is_immediate() {
+    async fn bursts_get_one_trailing_refresh_and_isolated_changes_get_none() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1/me/player"))
             .respond_with(ResponseTemplate::new(204))
-            .expect(3)
+            .expect(4)
             .mount(&server)
             .await;
         let (client, state) = mock_app(&server).await;
@@ -656,10 +717,16 @@ mod tests {
         wait_for_refresh(immediate).await;
 
         let first = last_update();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert_eq!(last_update(), first);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        wait_for_refresh(first).await;
+        let trailing = last_update();
         state.playback_changed.notify_one();
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(1001)).await;
-        wait_for_refresh(first).await;
+        wait_for_refresh(trailing).await;
         tokio::time::advance(Duration::from_secs(3)).await;
         drop(tx);
         dispatcher.await.unwrap();
@@ -848,6 +915,20 @@ mod tests {
         dispatcher.apply(old, result.unwrap()).unwrap();
         assert!(state.data.read().user_data.saved_tracks.is_empty());
         assert!(on_disk().contains_key(&id.uri()));
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_the_active_liked_read_without_starting_a_follow_up() {
+        let server = MockServer::start().await;
+        expect_request(&server, "GET", "/v1/me/tracks", ResponseTemplate::new(500)).await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let request = ClientRequest::GetContext(ContextId::Tracks(USER_LIKED_TRACKS_ID.clone()));
+        dispatcher.dispatch(request.clone());
+        dispatcher.dispatch(request);
+        dispatcher.closed = true;
+        assert!(dispatcher.complete_next().await.is_err());
+        assert!(dispatcher.tasks.is_empty());
     }
 
     #[tokio::test]

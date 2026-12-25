@@ -24,7 +24,10 @@ const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CONTEXT_REFRESH_THROTTLE: Duration = Duration::from_secs(5);
 const QUEUE_REFRESH_THROTTLE: Duration = Duration::from_secs(5);
 
-pub(super) async fn wait_for_reconnect(state: &SharedState, client: &super::AppClient) {
+pub(super) async fn wait_for_reconnect(
+    state: &SharedState,
+    client: &super::AppClient,
+) -> super::PlaybackInit {
     let mut interval = tokio::time::interval(SESSION_CHECK_INTERVAL);
     // If a check ever runs long (e.g. a slow reconnect), skip missed ticks
     // rather than firing them back-to-back.
@@ -46,7 +49,7 @@ pub(super) async fn wait_for_reconnect(state: &SharedState, client: &super::AppC
         }
         tracing::info!(restart, "Creating a new Spotify session");
         match client.new_session(Some(state), false).await {
-            Ok(()) => return,
+            Ok(init) => return init,
             Err(err) => tracing::error!("Failed to reconnect the client's session: {err:#}"),
         }
     }

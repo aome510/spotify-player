@@ -42,6 +42,11 @@ use response::{ClientResponse, PlaylistChange};
 use serde::{Deserialize, Serialize};
 pub(crate) use spotify::{PkceWebApiClient, WebApiClient};
 
+pub struct PlaybackInit {
+    resume: bool,
+    retired: Option<String>,
+}
+
 /// The application's Spotify client
 #[derive(Clone)]
 pub struct AppClient {
@@ -212,8 +217,13 @@ impl AppClient {
         Ok(())
     }
 
-    /// Create a new client session
-    pub async fn new_session(&self, state: Option<&SharedState>, reauth: bool) -> Result<()> {
+    /// Connect the session. Callers with a UI or daemon start playback initialization
+    /// after invalidating any caches belonging to the previous session.
+    pub async fn new_session(
+        &self,
+        state: Option<&SharedState>,
+        reauth: bool,
+    ) -> Result<PlaybackInit> {
         // Capture whether playback was active *before* tearing down any existing streaming
         // connection. Shutting down the old `librespot` spirc pauses playback Spotify-side
         // (and a broken session leaves it paused too), so we use this to resume on the new
@@ -258,21 +268,23 @@ impl AppClient {
             tracing::warn!("Failed to refresh auth token after creating a new session: {err:#}");
         }
 
-        if let Some(state) = state {
-            let state = state.clone();
-            let client = self.clone();
-            let retired = retired.filter(|_| connected);
-            tokio::spawn(async move {
-                if let Err(err) = client
-                    .initialize_playback(&state, was_playing, retired.as_deref())
-                    .await
-                {
-                    tracing::error!("Failed to initialize playback: {err:#}");
-                }
-            });
-        }
+        Ok(PlaybackInit {
+            resume: was_playing,
+            retired: retired.filter(|_| connected),
+        })
+    }
 
-        Ok(())
+    pub fn start_playback_initialization(&self, state: &SharedState, init: PlaybackInit) {
+        let state = state.clone();
+        let client = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = client
+                .initialize_playback(&state, init.resume, init.retired.as_deref())
+                .await
+            {
+                tracing::error!("Failed to initialize playback: {err:#}");
+            }
+        });
     }
 
     /// Create a new streaming connection

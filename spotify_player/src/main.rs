@@ -137,10 +137,11 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
     let client = client::AppClient::new()
         .await
         .context("construct app client")?;
-    client
+    let playback_init = client
         .new_session(Some(state), true)
         .await
         .context("initialize new Spotify session")?;
+    client.start_playback_initialization(state, playback_init);
 
     // request user data
     client_pub.send(client::ClientRequest::GetCurrentUser)?;

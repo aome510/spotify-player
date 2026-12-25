@@ -86,7 +86,10 @@ impl PlayerState {
         let current = name(playback.as_ref());
         let changed = !current.is_empty() && current != name(self.playback.as_ref());
         let device_changed = match (&self.buffered_playback, &playback) {
-            (Some(buffer), Some(snapshot)) => buffer.device_id != snapshot.device.id,
+            (Some(buffer), Some(snapshot)) => {
+                buffer.device_id != snapshot.device.id
+                    || (buffer.device_id.is_none() && buffer.device_name != snapshot.device.name)
+            }
             (None, None) => false,
             _ => true,
         };
@@ -97,7 +100,7 @@ impl PlayerState {
                 if let Some(previous) = self
                     .buffered_playback
                     .as_ref()
-                    .filter(|_| buffer.volume.unwrap_or_default() == 0)
+                    .filter(|_| !device_changed && buffer.volume == Some(0))
                 {
                     buffer.mute_state = previous.mute_state;
                     buffer.volume = previous.mute_state.or(buffer.volume);
