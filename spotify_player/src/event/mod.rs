@@ -579,6 +579,14 @@ fn handle_global_command(
     ui: &mut UIStateGuard,
     count: Option<usize>,
 ) -> Result<bool> {
+    let send_relative = |action: PlayerAction| -> Result<()> {
+        // An unavailable control still consumes the key sequence and its count.
+        match ClientRequest::player(state, action) {
+            Ok(request) => client_pub.send(request)?,
+            Err(err) => tracing::debug!("Skipping unavailable playback control: {err:#}"),
+        }
+        Ok(())
+    };
     match command {
         Command::Quit => {
             ui.is_running = false;
@@ -598,11 +606,7 @@ fn handle_global_command(
         Command::Shuffle => {
             client_pub.send(ClientRequest::player(state, PlayerRequest::Shuffle)?)?;
         }
-        Command::VolumeChange { offset } => {
-            if let Ok(request) = ClientRequest::player(state, PlayerAction::ChangeVolume(offset)) {
-                client_pub.send(request)?;
-            }
-        }
+        Command::VolumeChange { offset } => send_relative(PlayerAction::ChangeVolume(offset))?,
         Command::Mute => {
             client_pub.send(ClientRequest::player(state, PlayerRequest::ToggleMute)?)?;
         }
@@ -619,9 +623,7 @@ fn handle_global_command(
             if matches!(command, Command::SeekBackward { .. }) {
                 delta = -delta;
             }
-            if let Ok(request) = ClientRequest::player(state, PlayerAction::SeekBy(delta)) {
-                client_pub.send(request)?;
-            }
+            send_relative(PlayerAction::SeekBy(delta))?;
         }
         Command::OpenCommandHelp => {
             ui.new_page(PageState::CommandHelp { scroll_offset: 0 });

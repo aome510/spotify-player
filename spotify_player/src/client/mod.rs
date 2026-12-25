@@ -1,6 +1,9 @@
-use std::collections::HashSet;
-use std::ops::Deref;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crate::state::Lyrics;
 use crate::{auth, config};
@@ -13,8 +16,6 @@ use crate::{
         USER_LIKED_TRACKS_URI, USER_RECENTLY_PLAYED_TRACKS_URI, USER_TOP_TRACKS_URI,
     },
 };
-
-use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use anyhow::Result;
@@ -38,7 +39,7 @@ pub use handlers::*;
 use middleware::SpotifyApiMiddleware;
 pub use request::*;
 use response::{ClientResponse, PlaylistChange};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 pub(crate) use spotify::{PkceWebApiClient, WebApiClient};
 
 /// The application's Spotify client
@@ -59,6 +60,15 @@ impl Deref for AppClient {
     fn deref(&self) -> &Self::Target {
         &self.api_client
     }
+}
+
+async fn cache_library<T: Serialize + Send + 'static>(key: FileCacheKey, items: T) -> Result<T> {
+    tokio::task::spawn_blocking(move || {
+        store_data_into_file_cache(key, &config::get_config().cache_folder, &items)
+            .with_context(|| format!("store {key:?} in the cache folder"))?;
+        Ok(items)
+    })
+    .await?
 }
 
 /// Build the Spotify Web API client from the configured client ID.
@@ -158,75 +168,48 @@ impl AppClient {
         })
     }
 
-    /// Initialize the application's playback upon creating a new session or during startup.
-    ///
-    /// `resume` controls whether playback should be (re)started on the device we connect to.
-    fn initialize_playback(
+    /// Discover existing playback before trying to connect a device on startup or reconnect.
+    async fn initialize_playback(
         &self,
         state: &SharedState,
         resume: bool,
-        retired: Option<String>,
-    ) -> tokio::task::JoinHandle<()> {
-        tokio::task::spawn({
-            let client = self.clone();
-            let state = state.clone();
-            async move {
-                let retired = retired.as_deref();
-                let max_retries = 3;
-                for i in 0..max_retries {
-                    // Only retries need to wait for Spotify to register the device.
-                    if i > 0 {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    }
+        retired: Option<&str>,
+    ) -> Result<()> {
+        for attempt in 1..=3 {
+            // Only retries need to wait for Spotify to register the device.
+            if attempt > 1 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            self.retrieve_current_playback(state, retired).await?;
+            if state.player.read().playback.is_some() {
+                tracing::info!("Playback already exists, skipping device connection.");
+                break;
+            }
 
-                    if let Err(err) = client.retrieve_current_playback(&state, retired).await {
-                        tracing::error!("Failed to retrieve current playback: {err:#}");
-                        return;
-                    }
-
-                    if state.player.read().playback.is_some() {
-                        tracing::info!("Playback already exists, skipping device connection.");
-                        break;
-                    }
-
-                    let id = match client.find_available_device(&state, retired).await {
-                        Ok(id) => id,
-                        Err(err) => {
-                            tracing::error!("Failed to find an available device: {err:#}");
-                            None
-                        }
-                    };
-
-                    if let Some(device_id) = id {
-                        tracing::info!(
-                            %device_id,
-                            resume,
-                            retry = i,
-                            max_retries,
-                            "Trying to connect to device"
-                        );
-                        if let Err(err) = client.transfer_playback(&device_id, Some(false)).await {
-                            tracing::warn!(%device_id, "Connection failed: {err:#}");
-                        } else {
-                            tracing::info!(%device_id, "Connection succeeded!");
-                            if resume {
-                                if let Err(err) =
-                                    client.resume_playback(Some(&device_id), None).await
-                                {
-                                    tracing::warn!(
-                                        "Failed to resume playback after reconnect: {err:#}"
-                                    );
-                                }
-                            }
-                            // upon new connection, reset the buffered playback
-                            state.player.write().buffered_playback = None;
-                            state.playback_changed.notify_one();
-                            break;
-                        }
-                    }
+            let device_id = match self.find_available_device(state, retired).await {
+                Ok(Some(id)) => id,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::error!("Failed to find an available device: {err:#}");
+                    continue;
+                }
+            };
+            tracing::info!(%device_id, resume, attempt, "Trying to connect to device");
+            if let Err(err) = self.transfer_playback(&device_id, Some(false)).await {
+                tracing::warn!(%device_id, "Connection failed: {err:#}");
+                continue;
+            }
+            tracing::info!(%device_id, "Connection succeeded!");
+            if resume {
+                if let Err(err) = self.resume_playback(Some(&device_id), None).await {
+                    tracing::warn!("Failed to resume playback after reconnect: {err:#}");
                 }
             }
-        })
+            state.player.write().buffered_playback = None;
+            state.playback_changed.notify_one();
+            break;
+        }
+        Ok(())
     }
 
     /// Create a new client session
@@ -276,7 +259,17 @@ impl AppClient {
         }
 
         if let Some(state) = state {
-            self.initialize_playback(state, was_playing, if connected { retired } else { None });
+            let state = state.clone();
+            let client = self.clone();
+            let retired = retired.filter(|_| connected);
+            tokio::spawn(async move {
+                if let Err(err) = client
+                    .initialize_playback(&state, was_playing, retired.as_deref())
+                    .await
+                {
+                    tracing::error!("Failed to initialize playback: {err:#}");
+                }
+            });
         }
 
         Ok(())
@@ -338,42 +331,32 @@ impl AppClient {
         )
         .filter(|_| streaming);
 
-        #[cfg(not(feature = "streaming"))]
-        let target = playback.clone();
         #[cfg(feature = "streaming")]
-        let target = if let (None, Some(action)) = (&playback, action) {
+        let (playback, discovered) = if let (None, Some(action)) = (&playback, action) {
             match self.recover_playback(action, None).await? {
                 RecoveryOutcome::Transferred(result) => {
                     return Ok(ClientResponse::RefreshPlayback(result))
                 }
                 RecoveryOutcome::Active => {
-                    // Artwork and notification failures must not block playback commands.
                     let current = self.current_playback2().await?;
-                    let target = current.as_ref().map(PlaybackMetadata::from_playback);
-                    return Ok(
-                        match self.handle_player_request(request, target.clone()).await {
-                            Ok(after) => ClientResponse::PlayerUpdated {
-                                before: target,
-                                after,
-                                wrote_volume,
-                            },
-                            Err(err) => ClientResponse::RefreshPlayback(Err(err)),
-                        },
-                    );
+                    (current.as_ref().map(PlaybackMetadata::from_playback), true)
                 }
-                RecoveryOutcome::Unavailable => None,
+                RecoveryOutcome::Unavailable => (None, false),
             }
         } else {
-            playback.clone()
+            (playback, false)
         };
 
         let explicit_transfer = matches!(request, PlayerRequest::TransferPlayback(..));
-        match self.handle_player_request(request, target).await {
+        match self.handle_player_request(request, playback.clone()).await {
             Ok(after) => Ok(ClientResponse::PlayerUpdated {
                 before: playback,
                 after,
                 wrote_volume,
             }),
+            // Publish the newly discovered device even when the command fails.
+            #[cfg(feature = "streaming")]
+            Err(error) if discovered => Ok(ClientResponse::RefreshPlayback(Err(error))),
             Err(error) if is_not_found_error(&error) => {
                 let Some(stale) = playback else {
                     return Err(error);
@@ -588,33 +571,17 @@ impl AppClient {
             }
             ClientRequest::GetUserFollowedArtists => {
                 let artists = self.current_user_followed_artists().await?;
-                store_data_into_file_cache(
-                    FileCacheKey::FollowedArtists,
-                    &config::get_config().cache_folder,
-                    &artists,
+                Response::UserFollowedArtists(
+                    cache_library(FileCacheKey::FollowedArtists, artists).await?,
                 )
-                .context("store user's followed artists into the cache folder")?;
-                Response::UserFollowedArtists(artists)
             }
             ClientRequest::GetUserSavedAlbums => {
                 let albums = self.current_user_saved_albums().await?;
-                store_data_into_file_cache(
-                    FileCacheKey::SavedAlbums,
-                    &config::get_config().cache_folder,
-                    &albums,
-                )
-                .context("store user's saved albums into the cache folder")?;
-                Response::UserSavedAlbums(albums)
+                Response::UserSavedAlbums(cache_library(FileCacheKey::SavedAlbums, albums).await?)
             }
             ClientRequest::GetUserSavedShows => {
                 let shows = self.current_user_saved_shows().await?;
-                store_data_into_file_cache(
-                    FileCacheKey::SavedShows,
-                    &config::get_config().cache_folder,
-                    &shows,
-                )
-                .context("store user's saved shows into the cache folder")?;
-                Response::UserSavedShows(shows)
+                Response::UserSavedShows(cache_library(FileCacheKey::SavedShows, shows).await?)
             }
             ClientRequest::GetContext(id) => self.get_context(id).await?,
             ClientRequest::Search(query) => {
@@ -2384,7 +2351,7 @@ pub(crate) mod tests {
             .mount(&server)
             .await;
         client
-            .initialize_playback(&state, false, retired.clone())
+            .initialize_playback(&state, false, retired.as_deref())
             .await
             .unwrap();
         assert!(state.player.read().playback.is_none());
@@ -2400,7 +2367,7 @@ pub(crate) mod tests {
             )
             .await;
             client
-                .initialize_playback(&state, true, retired.clone())
+                .initialize_playback(&state, true, retired.as_deref())
                 .await
                 .unwrap();
             assert_eq!(

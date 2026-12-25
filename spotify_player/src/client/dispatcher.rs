@@ -35,7 +35,7 @@ pub struct RequestDispatcher<'a> {
     tasks: JoinSet<Result<CompletedRequest>>,
     // A URI can be reused after invalidation while its old task is still running.
     contexts: HashMap<String, Id>,
-    refresh_liked: LikedRefresh,
+    liked_refresh: LikedRefresh,
     scheduled_playback: Option<Id>,
     reconcile_after: Option<Instant>,
 }
@@ -47,7 +47,7 @@ impl<'a> RequestDispatcher<'a> {
             state,
             tasks: JoinSet::new(),
             contexts: HashMap::new(),
-            refresh_liked: LikedRefresh::None,
+            liked_refresh: LikedRefresh::None,
             scheduled_playback: None,
             reconcile_after: None,
         }
@@ -90,7 +90,7 @@ impl<'a> RequestDispatcher<'a> {
 
     fn reset_caches(&mut self) {
         self.contexts.clear();
-        self.refresh_liked = LikedRefresh::None;
+        self.liked_refresh = LikedRefresh::None;
         self.state.data.write().caches = MemoryCaches::new();
 
         // The page watcher doesn't load Tracks contexts, even when the page is still opening.
@@ -112,41 +112,38 @@ impl<'a> RequestDispatcher<'a> {
         }
     }
 
+    fn invalidate_liked_tracks(&mut self) {
+        if self.contexts.contains_key(USER_LIKED_TRACKS_URI) {
+            self.liked_refresh = LikedRefresh::Invalidated;
+        }
+    }
+
     fn dispatch(&mut self, request: ClientRequest) {
-        let key = match &request {
+        let data = &self.state.data;
+        match &request {
             ClientRequest::GetContext(id) => {
                 let uri = id.uri();
                 if self.contexts.contains_key(&uri) {
-                    if uri == USER_LIKED_TRACKS_URI && self.refresh_liked == LikedRefresh::None {
-                        self.refresh_liked = LikedRefresh::Queued;
+                    if uri == USER_LIKED_TRACKS_URI && self.liked_refresh == LikedRefresh::None {
+                        self.liked_refresh = LikedRefresh::Queued;
                     }
                     return;
                 }
-                if uri != USER_LIKED_TRACKS_URI
-                    && self.state.data.read().caches.context.contains_key(&uri)
-                {
+                if uri != USER_LIKED_TRACKS_URI && data.read().caches.context.contains_key(&uri) {
                     return;
                 }
-                Some(uri)
+                let task = self.spawn_request(request);
+                self.contexts.insert(uri, task);
+                return;
             }
             ClientRequest::GetLyrics { track_id }
-                if self
-                    .state
-                    .data
-                    .read()
-                    .caches
-                    .lyrics
-                    .contains_key(&track_id.uri()) =>
+                if data.read().caches.lyrics.contains_key(&track_id.uri()) =>
             {
                 return
             }
-            _ => None,
-        };
-
-        let id = self.spawn_request(request);
-        if let Some(uri) = key {
-            self.contexts.insert(uri, id);
+            _ => {}
         }
+        self.spawn_request(request);
     }
 
     fn spawn_request(&mut self, request: ClientRequest) -> Id {
@@ -207,10 +204,10 @@ impl<'a> RequestDispatcher<'a> {
         if result.is_err() {
             self.contexts.retain(|_, owner| *owner != id);
         }
-        if self.refresh_liked != LikedRefresh::None
+        if self.liked_refresh != LikedRefresh::None
             && !self.contexts.contains_key(USER_LIKED_TRACKS_URI)
         {
-            self.refresh_liked = LikedRefresh::None;
+            self.liked_refresh = LikedRefresh::None;
             self.dispatch(ClientRequest::GetContext(ContextId::Tracks(
                 USER_LIKED_TRACKS_ID.clone(),
             )));
@@ -384,7 +381,7 @@ impl<'a> RequestDispatcher<'a> {
                 self.contexts.remove(&uri);
                 let mut data = state.data.write();
                 if let Some((tracks, file)) = saved_tracks {
-                    if self.refresh_liked == LikedRefresh::Invalidated {
+                    if self.liked_refresh == LikedRefresh::Invalidated {
                         return Ok(());
                     }
                     file.persist(
@@ -412,18 +409,14 @@ impl<'a> RequestDispatcher<'a> {
                 }
             }
             Response::AddedToLibrary(item) => {
-                if matches!(*item, Item::Track(_))
-                    && self.contexts.contains_key(USER_LIKED_TRACKS_URI)
-                {
-                    self.refresh_liked = LikedRefresh::Invalidated;
+                if matches!(*item, Item::Track(_)) {
+                    self.invalidate_liked_tracks();
                 }
                 state.data.write().user_data.add(*item);
             }
             Response::DeletedFromLibrary(item) => {
-                if matches!(item, ItemId::Track(_))
-                    && self.contexts.contains_key(USER_LIKED_TRACKS_URI)
-                {
-                    self.refresh_liked = LikedRefresh::Invalidated;
+                if matches!(item, ItemId::Track(_)) {
+                    self.invalidate_liked_tracks();
                 }
                 state.data.write().user_data.remove(&item);
             }
@@ -435,6 +428,7 @@ impl<'a> RequestDispatcher<'a> {
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

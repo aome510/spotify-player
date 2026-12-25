@@ -431,25 +431,27 @@ async fn handle_playback_request(
             percent,
             is_offset: false,
         } => PlayerAction::SetVolume(percent.try_into()?),
-        Command::Seek(offset) => PlayerAction::SeekBy(
-            chrono::Duration::try_milliseconds(offset).context("invalid seek offset")?,
-        ),
+        Command::Seek(offset) => {
+            let delta =
+                chrono::Duration::try_milliseconds(offset).context("invalid seek offset")?;
+            if app.is_some() {
+                // A remote seek may have changed both the position and the active device.
+                let snapshot = client
+                    .current_playback2()
+                    .await?
+                    .context("no active playback")?;
+                PlayerAction::SeekFrom {
+                    progress: snapshot.progress.context("playback has no progress")?,
+                    delta,
+                    playback: PlaybackMetadata::from_playback(&snapshot),
+                }
+            } else {
+                PlayerAction::SeekBy(delta)
+            }
+        }
     };
 
     if let Some((state, tx)) = app {
-        let action = if let PlayerAction::SeekBy(delta) = action {
-            let snapshot = client
-                .current_playback2()
-                .await?
-                .context("no active playback")?;
-            PlayerAction::SeekFrom {
-                progress: snapshot.progress.context("playback has no progress")?,
-                delta,
-                playback: PlaybackMetadata::from_playback(&snapshot),
-            }
-        } else {
-            action
-        };
         tx.send(ClientRequest::player(state, action)?)?;
     } else {
         let mut player = PlayerState::default();
