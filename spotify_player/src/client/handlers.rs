@@ -2,7 +2,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use rspotify::model::{Id, PlayableItem};
-use tracing::Instrument;
 
 use crate::{
     config,
@@ -20,34 +19,12 @@ struct PlayerEventHandlerState {
     last_queue_refresh: Option<(String, Instant)>,
 }
 
-/// starts the client's request handler
-pub async fn start_client_handler(
-    state: &SharedState,
-    client: &super::AppClient,
-    client_sub: &flume::Receiver<ClientRequest>,
-) {
-    while let Ok(request) = client_sub.recv_async().await {
-        let state = state.clone();
-        let client = client.clone();
-        let span = tracing::info_span!("client_request", request = ?request);
-
-        tokio::task::spawn(
-            async move {
-                if let Err(err) = client.handle_request(&state, request).await {
-                    tracing::error!("Failed to handle client request: {err:#}");
-                }
-            }
-            .instrument(span),
-        );
-    }
-}
-
 /// Interval between background session-validity checks.
 const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CONTEXT_REFRESH_THROTTLE: Duration = Duration::from_secs(5);
 const QUEUE_REFRESH_THROTTLE: Duration = Duration::from_secs(5);
 
-pub async fn start_session_watcher(state: SharedState, client: super::AppClient) {
+pub(super) async fn wait_for_reconnect(state: &SharedState, client: &super::AppClient) {
     let mut interval = tokio::time::interval(SESSION_CHECK_INTERVAL);
     // If a check ever runs long (e.g. a slow reconnect), skip missed ticks
     // rather than firing them back-to-back.
@@ -55,8 +32,12 @@ pub async fn start_session_watcher(state: SharedState, client: super::AppClient)
 
     loop {
         interval.tick().await;
-        if let Err(err) = client.check_valid_session(&state).await {
-            tracing::error!("Failed to check/reconnect the client's session: {err:#}");
+        if client.spotify.session().await.is_invalid() {
+            tracing::info!("Client's current session is invalid, creating a new session...");
+            match client.new_session(Some(state), false).await {
+                Ok(()) => return,
+                Err(err) => tracing::error!("Failed to reconnect the client's session: {err:#}"),
+            }
         }
     }
 }

@@ -8,7 +8,7 @@ use crate::{
     auth::AuthConfig,
     state::{
         store_data_into_file_cache, Album, AlbumId, Artist, ArtistId, Category, Context, ContextId,
-        Device, FileCacheKey, Item, ItemId, MemoryCaches, Playback, PlaybackMetadata, Playlist,
+        Device, FileCacheKey, Item, ItemId, Playback, PlaybackMetadata, Playlist,
         PlaylistFolderItem, PlaylistId, SearchResults, SharedState, Show, ShowId, Track, TrackId,
         UserId, TTL_CACHE_DURATION, USER_LIKED_TRACKS_URI, USER_RECENTLY_PLAYED_TRACKS_URI,
         USER_TOP_TRACKS_URI,
@@ -27,14 +27,18 @@ use parking_lot::Mutex;
 use rspotify::model::LibraryId;
 use rspotify::{http::Query, prelude::*};
 
+mod dispatcher;
 mod handlers;
 mod middleware;
 mod request;
+mod response;
 mod spotify;
 
+pub use dispatcher::RequestDispatcher;
 pub use handlers::*;
 use middleware::SpotifyApiMiddleware;
 pub use request::*;
+use response::{ClientResponse, PlaylistChange};
 use serde::Deserialize;
 pub(crate) use spotify::{PkceWebApiClient, WebApiClient};
 
@@ -271,22 +275,9 @@ impl AppClient {
         }
 
         if let Some(state) = state {
-            // reset the application's caches
-            state.data.write().caches = MemoryCaches::new();
             self.initialize_playback(state, was_playing);
         }
 
-        Ok(())
-    }
-
-    /// Check if the current session is valid and if invalid, create a new session
-    pub async fn check_valid_session(&self, state: &SharedState) -> Result<()> {
-        if self.spotify.session().await.is_invalid() {
-            tracing::info!("Client's current session is invalid, creating a new session...");
-            self.new_session(Some(state), false)
-                .await
-                .context("create new client session")?;
-        }
         Ok(())
     }
 
@@ -554,55 +545,40 @@ impl AppClient {
         Ok(Some(playback))
     }
 
-    /// Handle a client request
-    pub(crate) async fn handle_request(
+    async fn handle_request(
         &self,
         state: &SharedState,
         request: ClientRequest,
-    ) -> Result<()> {
-        let timer = tokio::time::Instant::now();
-
-        match request {
+    ) -> Result<ClientResponse> {
+        use ClientResponse as Response;
+        Ok(match request {
             ClientRequest::GetBrowseCategories => {
-                let categories = self.browse_categories().await?;
-                state.data.write().browse.categories = Some(categories);
+                Response::BrowseCategories(self.browse_categories().await?)
             }
             ClientRequest::GetBrowseCategoryPlaylists(category) => {
                 let playlists = self.browse_category_playlists(&category.id).await?;
-                state
-                    .data
-                    .write()
-                    .browse
-                    .category_playlists
-                    .insert(category.id, playlists);
+                Response::BrowseCategoryPlaylists(category.id, playlists)
             }
             ClientRequest::GetLyrics { track_id } => {
-                let uri = track_id.uri();
-                if !state.data.read().caches.lyrics.contains_key(&uri) {
-                    let lyrics = self.lyrics(track_id).await?;
-                    state
-                        .data
-                        .write()
-                        .caches
-                        .lyrics
-                        .insert(uri, lyrics, *TTL_CACHE_DURATION);
-                }
+                Response::Lyrics(track_id.uri(), self.lyrics(track_id).await?)
             }
             #[cfg(feature = "streaming")]
             ClientRequest::RestartIntegratedClient => {
                 self.new_session(Some(state), false).await?;
+                Response::SessionRestarted
             }
             ClientRequest::GetCurrentUser => {
-                let user = self.current_user().await?;
-                state.data.write().user_data.user = Some(user);
+                Response::CurrentUser(Box::new(self.current_user().await?))
             }
             ClientRequest::Player(request) => {
                 let playback = state.player.read().buffered_playback.clone();
                 self.handle_player_request_with_state(state, request, playback)
                     .await?;
+                Response::Done
             }
             ClientRequest::GetCurrentPlayback => {
                 self.retrieve_current_playback(state, true).await?;
+                Response::Done
             }
             ClientRequest::GetDevices => {
                 #[allow(unused_mut)]
@@ -618,7 +594,7 @@ impl AppClient {
                     self.ensure_integrated_device(&mut devices).await;
                 }
 
-                state.player.write().devices = devices;
+                Response::Devices(devices)
             }
             ClientRequest::GetUserPlaylists => {
                 let playlists = self.current_user_playlists().await?;
@@ -637,7 +613,7 @@ impl AppClient {
                     &playlists,
                 )
                 .context("store user's playlists into the cache folder")?;
-                state.data.write().user_data.playlists = playlists;
+                Response::UserPlaylists(playlists)
             }
             ClientRequest::GetUserFollowedArtists => {
                 let artists = self.current_user_followed_artists().await?;
@@ -647,7 +623,7 @@ impl AppClient {
                     &artists,
                 )
                 .context("store user's followed artists into the cache folder")?;
-                state.data.write().user_data.followed_artists = artists;
+                Response::UserFollowedArtists(artists)
             }
             ClientRequest::GetUserSavedAlbums => {
                 let albums = self.current_user_saved_albums().await?;
@@ -657,7 +633,7 @@ impl AppClient {
                     &albums,
                 )
                 .context("store user's saved albums into the cache folder")?;
-                state.data.write().user_data.saved_albums = albums;
+                Response::UserSavedAlbums(albums)
             }
             ClientRequest::GetUserSavedShows => {
                 let shows = self.current_user_saved_shows().await?;
@@ -667,79 +643,19 @@ impl AppClient {
                     &shows,
                 )
                 .context("store user's saved shows into the cache folder")?;
-                state.data.write().user_data.saved_shows = shows;
+                Response::UserSavedShows(shows)
             }
-            ClientRequest::GetContext(context) => {
-                let uri = context.uri();
-                // Liked tracks must always be refreshed to keep user_data.saved_tracks in sync.
-                let cache_miss = uri != USER_LIKED_TRACKS_URI
-                    && !state.data.read().caches.context.contains_key(&uri);
-                let is_liked = uri == USER_LIKED_TRACKS_URI;
-                if cache_miss || is_liked {
-                    let ctx = match context {
-                        ContextId::Playlist(playlist_id) => {
-                            self.playlist_context(playlist_id).await?
-                        }
-                        ContextId::Album(album_id) => self.album_context(album_id).await?,
-                        ContextId::Artist(artist_id) => self.artist_context(artist_id).await?,
-                        ContextId::Tracks(tracks_id) => match tracks_id.uri.as_str() {
-                            USER_TOP_TRACKS_URI => Context::Tracks {
-                                tracks: self.current_user_top_tracks().await?,
-                                desc: "User's top tracks".to_string(),
-                            },
-                            USER_RECENTLY_PLAYED_TRACKS_URI => Context::Tracks {
-                                tracks: self.current_user_recently_played_tracks().await?,
-                                desc: "User's recently played tracks".to_string(),
-                            },
-                            USER_LIKED_TRACKS_URI => {
-                                let tracks = self.current_user_saved_tracks().await?;
-                                let tracks_hm = tracks
-                                    .iter()
-                                    .map(|t| (t.id.uri(), t.clone()))
-                                    .collect::<HashMap<_, _>>();
-                                store_data_into_file_cache(
-                                    FileCacheKey::SavedTracks,
-                                    &config::get_config().cache_folder,
-                                    &tracks_hm,
-                                )
-                                .context("store user's saved tracks into the cache folder")?;
-                                state.data.write().user_data.saved_tracks = tracks_hm;
-                                Context::Tracks {
-                                    tracks,
-                                    desc: "User's liked tracks".to_string(),
-                                }
-                            }
-                            u if u.starts_with("radio:") => Context::Tracks {
-                                tracks: self.radio_tracks(u["radio:".len()..].to_string()).await?,
-                                desc: tracks_id.kind.clone(),
-                            },
-                            uri => anyhow::bail!("unsupported Tracks context: {uri}"),
-                        },
-                        ContextId::Show(show_id) => self.show_context(show_id).await?,
-                    };
-
-                    state
-                        .data
-                        .write()
-                        .caches
-                        .context
-                        .insert(uri, ctx, *TTL_CACHE_DURATION);
-                }
+            ClientRequest::GetContext(id) => self.get_context(id).await?,
+            ClientRequest::Search(query) => {
+                let result = self.search(&query).await;
+                Response::Search(query, result)
             }
-            ClientRequest::Search(query) => match self.search(&query).await {
-                Ok(results) => state.data.write().caches.complete_search(query, results),
-                Err(err) => {
-                    state.data.write().caches.fail_search(query);
-                    return Err(err);
-                }
-            },
-
             ClientRequest::AddPlayableToQueue(playable_id) => {
                 self.add_item_to_queue(playable_id, None).await?;
+                Response::Done
             }
             ClientRequest::AddPlayableToPlaylist(playlist_id, playable_id) => {
-                self.add_item_to_playlist(state, playlist_id, playable_id)
-                    .await?;
+                self.add_item_to_playlist(playlist_id, playable_id).await?
             }
             ClientRequest::AddAlbumToQueue(album_id) => {
                 let album_context = self.album_context(album_id).await?;
@@ -750,20 +666,16 @@ impl AppClient {
                             .await?;
                     }
                 }
+                Response::Done
             }
             ClientRequest::DeleteTrackFromPlaylist(playlist_id, track_id) => {
-                self.delete_track_from_playlist(state, playlist_id, track_id)
-                    .await?;
+                self.delete_track_from_playlist(playlist_id, track_id)
+                    .await?
             }
-            ClientRequest::AddToLibrary(item) => {
-                self.add_to_library(state, item).await?;
-            }
-            ClientRequest::DeleteFromLibrary(id) => {
-                self.delete_from_library(state, id).await?;
-            }
+            ClientRequest::AddToLibrary(item) => self.add_to_library(item).await?,
+            ClientRequest::DeleteFromLibrary(id) => self.delete_from_library(id).await?,
             ClientRequest::GetCurrentUserQueue => {
-                let queue = self.current_user_queue().await?;
-                state.player.write().queue = Some(queue);
+                Response::CurrentUserQueue(Box::new(self.current_user_queue().await?))
             }
             ClientRequest::ReorderPlaylistItems {
                 playlist_id,
@@ -773,14 +685,13 @@ impl AppClient {
                 snapshot_id,
             } => {
                 self.reorder_playlist_items(
-                    state,
                     playlist_id,
                     insert_index,
                     range_start,
                     range_length,
                     snapshot_id.as_deref(),
                 )
-                .await?;
+                .await?
             }
             ClientRequest::CreatePlaylist {
                 playlist_name,
@@ -804,24 +715,70 @@ impl AppClient {
                             .id
                     }
                 };
-                self.create_new_playlist(
-                    state,
-                    user_id,
-                    playlist_name.as_str(),
-                    public,
-                    collab,
-                    desc.as_str(),
-                )
-                .await?;
+                let playlist = self
+                    .create_new_playlist(
+                        user_id,
+                        playlist_name.as_str(),
+                        public,
+                        collab,
+                        desc.as_str(),
+                    )
+                    .await?;
+                Response::AddedToLibrary(Box::new(Item::Playlist(playlist)))
             }
-        }
+        })
+    }
 
-        tracing::info!(
-            "Successfully handled the client request, took: {}ms",
-            timer.elapsed().as_millis()
-        );
-
-        Ok(())
+    async fn get_context(&self, id: ContextId) -> Result<ClientResponse> {
+        let uri = id.uri();
+        let mut saved_tracks = None;
+        let context = match id {
+            ContextId::Playlist(id) => self.playlist_context(id).await?,
+            ContextId::Album(id) => self.album_context(id).await?,
+            ContextId::Artist(id) => self.artist_context(id).await?,
+            ContextId::Show(id) => self.show_context(id).await?,
+            ContextId::Tracks(id) => match uri.as_str() {
+                USER_TOP_TRACKS_URI => Context::Tracks {
+                    tracks: self.current_user_top_tracks().await?,
+                    desc: "User's top tracks".to_string(),
+                },
+                USER_RECENTLY_PLAYED_TRACKS_URI => Context::Tracks {
+                    tracks: self.current_user_recently_played_tracks().await?,
+                    desc: "User's recently played tracks".to_string(),
+                },
+                USER_LIKED_TRACKS_URI => {
+                    let tracks = self.current_user_saved_tracks().await?;
+                    // Stage the file off the dispatcher; only a current response may publish it.
+                    let (tracks, staged) = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let by_uri = tracks
+                            .iter()
+                            .map(|t| (t.id.uri(), t.clone()))
+                            .collect::<HashMap<_, _>>();
+                        let file =
+                            tempfile::NamedTempFile::new_in(&config::get_config().cache_folder)?;
+                        crate::state::write_file_cache(file.as_file(), &by_uri)?;
+                        Ok((tracks, (by_uri, file)))
+                    })
+                    .await?
+                    .context("stage user's saved tracks in the cache folder")?;
+                    saved_tracks = Some(staged);
+                    Context::Tracks {
+                        tracks,
+                        desc: "User's liked tracks".to_string(),
+                    }
+                }
+                u if u.starts_with("radio:") => Context::Tracks {
+                    tracks: self.radio_tracks(u["radio:".len()..].to_string()).await?,
+                    desc: id.kind,
+                },
+                uri => anyhow::bail!("unsupported Tracks context: {uri}"),
+            },
+        };
+        Ok(ClientResponse::Context {
+            uri,
+            context: Box::new(context),
+            saved_tracks,
+        })
     }
 
     /// Get lyrics of a given track, return None if no lyrics is available
@@ -1308,12 +1265,11 @@ impl AppClient {
     }
 
     /// Add a playable item to a playlist
-    pub async fn add_item_to_playlist(
+    async fn add_item_to_playlist(
         &self,
-        state: &SharedState,
         playlist_id: PlaylistId<'_>,
         playable_id: PlayableId<'_>,
-    ) -> Result<()> {
+    ) -> Result<ClientResponse> {
         // remove all the occurrences of the track to ensure no duplication in the playlist
         self.playlist_remove_all_occurrences_of_items(
             playlist_id.as_ref(),
@@ -1325,19 +1281,22 @@ impl AppClient {
         let result = self
             .playlist_add_items(playlist_id.as_ref(), [playable_id.as_ref()], None)
             .await;
-        // The removal already succeeded even if adding the item back failed.
-        state.data.write().caches.context.remove(&playlist_id.uri());
-        result.context("add playlist item after removing existing occurrences")?;
-        Ok(())
+        Ok(ClientResponse::PlaylistUpdated(
+            playlist_id.uri(),
+            PlaylistChange::Invalidate(
+                result
+                    .map(|_| ())
+                    .context("add playlist item after removing existing occurrences"),
+            ),
+        ))
     }
 
     /// Remove a track from a playlist
-    pub async fn delete_track_from_playlist(
+    async fn delete_track_from_playlist(
         &self,
-        state: &SharedState,
         playlist_id: PlaylistId<'_>,
-        track_id: TrackId<'_>,
-    ) -> Result<()> {
+        track_id: TrackId<'static>,
+    ) -> Result<ClientResponse> {
         // remove all the occurrences of the track to ensure no duplication in the playlist
         self.playlist_remove_all_occurrences_of_items(
             playlist_id.as_ref(),
@@ -1346,30 +1305,21 @@ impl AppClient {
         )
         .await?;
 
-        // After making a delete request, update the playlist in-memory data stored inside the app caches.
-        if let Some(Context::Playlist { tracks, .. }) = state
-            .data
-            .write()
-            .caches
-            .context
-            .get_mut(&playlist_id.uri())
-        {
-            tracks.retain(|t| t.id != track_id);
-        }
-
-        Ok(())
+        Ok(ClientResponse::PlaylistUpdated(
+            playlist_id.uri(),
+            PlaylistChange::Removed(track_id),
+        ))
     }
 
     /// Reorder items in a playlist
     async fn reorder_playlist_items(
         &self,
-        state: &SharedState,
         playlist_id: PlaylistId<'_>,
         insert_index: usize,
         range_start: usize,
         range_length: Option<usize>,
         snapshot_id: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<ClientResponse> {
         let insert_before = if insert_index > range_start {
             insert_index + 1
         } else {
@@ -1385,22 +1335,14 @@ impl AppClient {
         )
         .await?;
 
-        let uri = playlist_id.uri();
-        let mut data = state.data.write();
-        if let Some(Context::Playlist { tracks, .. }) = data.caches.context.get_mut(&uri) {
-            if range_length.unwrap_or(1) != 1
-                || range_start >= tracks.len()
-                || insert_index >= tracks.len()
-            {
-                tracing::warn!(%uri, "Cannot apply playlist reorder to cached tracks; invalidating context");
-                data.caches.context.remove(&uri);
-                return Ok(());
-            }
-            let track = tracks.remove(range_start);
-            tracks.insert(insert_index, track);
-        }
-
-        Ok(())
+        Ok(ClientResponse::PlaylistUpdated(
+            playlist_id.uri(),
+            PlaylistChange::Reordered {
+                from: range_start,
+                to: insert_index,
+                length: range_length.unwrap_or(1),
+            },
+        ))
     }
 
     pub(crate) async fn is_in_library(&self, id: LibraryId<'_>) -> Result<bool> {
@@ -1414,7 +1356,7 @@ impl AppClient {
         Ok(*contains)
     }
 
-    async fn add_to_library(&self, state: &SharedState, item: Item) -> Result<()> {
+    async fn add_to_library(&self, item: Item) -> Result<ClientResponse> {
         let id = match &item {
             Item::Track(track) => LibraryId::Track(track.id.as_ref()),
             Item::Album(album) => LibraryId::Album(album.id.as_ref()),
@@ -1423,26 +1365,13 @@ impl AppClient {
             Item::Show(show) => LibraryId::Show(show.id.as_ref()),
         };
         if self.is_in_library(id.as_ref()).await? {
-            return Ok(());
+            return Ok(ClientResponse::Done);
         }
         self.library_add([id]).await?;
-
-        let user_data = &mut state.data.write().user_data;
-        match item {
-            Item::Track(track) => {
-                user_data.saved_tracks.insert(track.id.uri(), track);
-            }
-            Item::Album(album) => user_data.saved_albums.insert(0, album),
-            Item::Artist(artist) => user_data.followed_artists.insert(0, artist),
-            Item::Playlist(playlist) => user_data
-                .playlists
-                .insert(0, PlaylistFolderItem::Playlist(playlist)),
-            Item::Show(show) => user_data.saved_shows.insert(0, show),
-        }
-        Ok(())
+        Ok(ClientResponse::AddedToLibrary(Box::new(item)))
     }
 
-    async fn delete_from_library(&self, state: &SharedState, id: ItemId) -> Result<()> {
+    async fn delete_from_library(&self, id: ItemId) -> Result<ClientResponse> {
         let library_id = match &id {
             ItemId::Track(id) => LibraryId::Track(id.as_ref()),
             ItemId::Album(id) => LibraryId::Album(id.as_ref()),
@@ -1451,21 +1380,7 @@ impl AppClient {
             ItemId::Show(id) => LibraryId::Show(id.as_ref()),
         };
         self.library_remove([library_id]).await?;
-
-        let user_data = &mut state.data.write().user_data;
-        match id {
-            ItemId::Track(id) => {
-                user_data.saved_tracks.remove(&id.uri());
-            }
-            ItemId::Album(id) => user_data.saved_albums.retain(|a| a.id != id),
-            ItemId::Artist(id) => user_data.followed_artists.retain(|a| a.id != id),
-            ItemId::Playlist(id) => user_data.playlists.retain(|item| match item {
-                PlaylistFolderItem::Playlist(p) => p.id != id,
-                PlaylistFolderItem::Folder(_) => true,
-            }),
-            ItemId::Show(id) => user_data.saved_shows.retain(|s| s.id != id),
-        }
-        Ok(())
+        Ok(ClientResponse::DeletedFromLibrary(id))
     }
 
     /// Get a track data
@@ -1834,13 +1749,12 @@ impl AppClient {
     /// Create a new playlist
     async fn create_new_playlist(
         &self,
-        state: &SharedState,
         user_id: UserId<'static>,
         playlist_name: &str,
         public: bool,
         collab: bool,
         desc: &str,
-    ) -> Result<()> {
+    ) -> Result<Playlist> {
         let playlist: Playlist = self
             .user_playlist_create(
                 user_id,
@@ -1856,13 +1770,7 @@ impl AppClient {
             playlist.name,
             playlist.id
         );
-        state
-            .data
-            .write()
-            .user_data
-            .playlists
-            .insert(0, PlaylistFolderItem::Playlist(playlist));
-        Ok(())
+        Ok(playlist)
     }
 
     #[cfg(feature = "notify")]
@@ -2119,7 +2027,7 @@ enum RecoveryOutcome {
 mod tests {
     use super::{
         is_not_found_error, move_seed_track_to_front, spotify::tests::client, AppClient,
-        ClientRequest, SharedState, WebApiClient,
+        ClientRequest, RequestDispatcher, SharedState, WebApiClient,
     };
     #[cfg(feature = "streaming")]
     use super::{InactiveDeviceAction, PlayerRequest, RecoveryOutcome};
@@ -2249,7 +2157,7 @@ mod tests {
         }
     }
 
-    async fn mock_app(server: &MockServer) -> (AppClient, SharedState) {
+    pub(super) async fn mock_app(server: &MockServer) -> (AppClient, SharedState) {
         use crate::{config, state::State};
         use std::sync::Arc;
 
@@ -2266,7 +2174,7 @@ mod tests {
         (client, state)
     }
 
-    fn playlist_response() -> serde_json::Value {
+    pub(super) fn playlist_response() -> serde_json::Value {
         serde_json::json!({
             "name": "mix", "id": "mix", "collaborative": false, "snapshot_id": "before",
             "owner": {"id": "user", "href": "", "external_urls": {}},
@@ -2312,7 +2220,10 @@ mod tests {
             collab: false,
             desc: String::new(),
         };
-        client.handle_request(&state, request).await.unwrap();
+        RequestDispatcher::new(&client, &state)
+            .execute(request)
+            .await
+            .unwrap();
         let data = state.data.read();
         assert!(data.user_data.is_followed_playlist(&sample_playlist()));
     }
@@ -2326,8 +2237,11 @@ mod tests {
         expect_request(&server, "GET", "/v1/me/library/contains", absent).await;
         expect_request(&server, "PUT", "/v1/me/library", ResponseTemplate::new(204)).await;
 
-        client
-            .add_to_library(&state, Item::Playlist(playlist.clone()))
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        dispatcher
+            .execute(ClientRequest::AddToLibrary(Item::Playlist(
+                playlist.clone(),
+            )))
             .await
             .unwrap();
         assert!(state.data.read().user_data.is_followed_playlist(&playlist));
@@ -2341,7 +2255,10 @@ mod tests {
             .await;
             let id = ItemId::Playlist(playlist.id.clone());
             assert_eq!(
-                client.delete_from_library(&state, id).await.is_ok(),
+                dispatcher
+                    .execute(ClientRequest::DeleteFromLibrary(id))
+                    .await
+                    .is_ok(),
                 success
             );
             assert_eq!(
@@ -2354,11 +2271,11 @@ mod tests {
     #[tokio::test]
     async fn missing_membership_result_does_not_trigger_a_write() {
         let server = MockServer::start().await;
-        let (client, state) = mock_app(&server).await;
+        let (client, _) = mock_app(&server).await;
         let empty = ResponseTemplate::new(200).set_body_json(Vec::<bool>::new());
         expect_request(&server, "GET", "/v1/me/library/contains", empty).await;
         let result = client
-            .add_to_library(&state, Item::Track(sample_track("track", "song")))
+            .add_to_library(Item::Track(sample_track("track", "song")))
             .await;
         assert!(result.is_err());
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -2396,8 +2313,11 @@ mod tests {
                 .mount(&server)
                 .await;
             let track = PlayableId::Track(TrackId::from_id("first").unwrap());
-            assert!(client
-                .add_item_to_playlist(&state, playlist.id.as_ref(), track)
+            assert!(RequestDispatcher::new(&client, &state)
+                .execute(ClientRequest::AddPlayableToPlaylist(
+                    playlist.id.clone(),
+                    track
+                ))
                 .await
                 .is_err());
             let data = state.data.read();
@@ -2429,8 +2349,14 @@ mod tests {
             (0, 1, Some(2)),
         ] {
             cache_playlist(&state, &playlist);
-            client
-                .reorder_playlist_items(&state, playlist.id.as_ref(), to, from, length, None)
+            RequestDispatcher::new(&client, &state)
+                .execute(ClientRequest::ReorderPlaylistItems {
+                    playlist_id: playlist.id.clone(),
+                    insert_index: to,
+                    range_start: from,
+                    range_length: length,
+                    snapshot_id: None,
+                })
                 .await
                 .unwrap();
             let data = state.data.read();

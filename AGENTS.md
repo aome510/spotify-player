@@ -20,7 +20,9 @@ This file guides coding agents when working in this repository.
 | `state/ui/`                   | `UIState`: page history stack, popup state, key buffer, count prefix        |
 | `client/mod.rs`               | `AppClient`: Spotify API calls, session management                          |
 | `client/request.rs`           | `ClientRequest` / `PlayerRequest` enums (async message types)               |
-| `client/handlers.rs`          | Tokio task: receives `ClientRequest`, dispatches API calls                  |
+| `client/response.rs`          | `ClientResponse`: typed results returned by client tasks                    |
+| `client/dispatcher.rs`        | `RequestDispatcher`: schedules requests and applies results to shared state  |
+| `client/handlers.rs`          | Session and player-event watchers                                           |
 | `config/mod.rs`               | `Configs` loaded once into a `OnceLock`; read via `config::get_config()`    |
 | `config/keymap.rs`            | Default keybindings and key sequence lookup                                 |
 | `config/theme.rs`             | Theme definitions and style resolution                                      |
@@ -46,7 +48,7 @@ Multiple OS threads communicate via `flume` channels and `Arc<State>`:
 - **Player-event watcher** — polls librespot playback state, sends `ClientRequest`s
 - **Media-control thread** — OS media key events (feature-gated)
 
-Event/UI threads never call async functions directly. They send a `ClientRequest` over a `flume` channel; the async handler updates `Arc<State>`.
+Event/UI threads never call async functions directly. They send a `ClientRequest` over a `flume` channel. The dispatcher runs API calls concurrently and applies catalog and library responses serially, so invalidated context loads cannot repopulate the cache.
 
 ### Feature flags
 

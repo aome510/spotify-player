@@ -60,6 +60,7 @@ regex = "1.13.2"
 daemonize = { version = "0.5.0", optional = true }
 rustfft = { version = "6", optional = true }
 ttl_cache = "0.5.1"
+tempfile = "3.27.0"
 clap_complete = "4.6.12"
 which = "8.0.7"
 fuzzy-matcher = { version = "0.3.7", optional = true }
@@ -69,7 +70,6 @@ futures = "0.3.34"
 ratatui-image = { version = "12.0.0", optional = true, default-features = false, features = ["crossterm"] }
 
 [dev-dependencies]
-tempfile = "3.27.0"
 wiremock = "0.6.5"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies.winit]
