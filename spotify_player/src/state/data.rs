@@ -1,4 +1,4 @@
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::{collections::HashMap, path::Path};
 
 use serde::{de::DeserializeOwned, Serialize};
@@ -20,6 +20,12 @@ pub enum FileCacheKey {
     SavedShows,
     SavedAlbums,
     SavedTracks,
+}
+
+impl FileCacheKey {
+    pub fn path(self, cache_folder: &Path) -> std::path::PathBuf {
+        cache_folder.join(format!("{self:?}_cache.json"))
+    }
 }
 
 /// default time-to-live cache duration
@@ -257,17 +263,20 @@ pub fn store_data_into_file_cache<T: Serialize>(
     cache_folder: &Path,
     data: &T,
 ) -> std::io::Result<()> {
-    let path = cache_folder.join(format!("{key:?}_cache.json"));
-    let f = BufWriter::new(std::fs::File::create(path)?);
-    serde_json::to_writer(f, data)?;
-    Ok(())
+    write_file_cache(std::fs::File::create(key.path(cache_folder))?, data)
+}
+
+pub fn write_file_cache<T: Serialize>(file: impl Write, data: &T) -> std::io::Result<()> {
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, data)?;
+    writer.flush()
 }
 
 pub fn load_data_from_file_cache<T>(key: FileCacheKey, cache_folder: &Path) -> Option<T>
 where
     T: DeserializeOwned,
 {
-    let path = cache_folder.join(format!("{key:?}_cache.json"));
+    let path = key.path(cache_folder);
     if path.exists() {
         tracing::info!("Loading {key:?} data from {}...", path.display());
         let f = BufReader::new(std::fs::File::open(path).expect("path exists"));

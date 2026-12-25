@@ -27,18 +27,32 @@ pub async fn start_client_handler(
     client_sub: &flume::Receiver<ClientRequest>,
 ) {
     while let Ok(request) = client_sub.recv_async().await {
+        client.dispatch_request(state, request);
+    }
+}
+
+impl super::AppClient {
+    pub(super) fn dispatch_request(
+        &self,
+        state: &SharedState,
+        request: ClientRequest,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let guard = match request.dedup_key() {
+            Some(key) => Some(self.in_flight.try_begin(key)?),
+            None => None,
+        };
         let state = state.clone();
-        let client = client.clone();
+        let client = self.clone();
         let span = tracing::info_span!("client_request", request = ?request);
 
-        tokio::task::spawn(
+        Some(tokio::task::spawn(
             async move {
-                if let Err(err) = client.handle_request(&state, request).await {
+                if let Err(err) = client.handle_request(&state, request, guard).await {
                     tracing::error!("Failed to handle client request: {err:#}");
                 }
             }
             .instrument(span),
-        );
+        ))
     }
 }
 

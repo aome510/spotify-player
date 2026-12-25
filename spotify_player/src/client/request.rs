@@ -60,3 +60,24 @@ pub enum ClientRequest {
         desc: String,
     },
 }
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum RequestKey {
+    Context(String),
+}
+
+impl RequestKey {
+    pub(super) fn refresh_on_duplicate(&self) -> bool {
+        // Unlike cache misses, explicit liked-track requests ask for fresh data.
+        matches!(self, Self::Context(uri) if uri == crate::state::USER_LIKED_TRACKS_URI)
+    }
+}
+
+impl ClientRequest {
+    pub(super) fn dedup_key(&self) -> Option<RequestKey> {
+        match self {
+            Self::GetContext(id) => Some(RequestKey::Context(id.uri())),
+            _ => None,
+        }
+    }
+}

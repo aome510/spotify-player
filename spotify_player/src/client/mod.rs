@@ -28,11 +28,13 @@ use rspotify::model::LibraryId;
 use rspotify::{http::Query, prelude::*};
 
 mod handlers;
+mod in_flight;
 mod middleware;
 mod request;
 mod spotify;
 
 pub use handlers::*;
+use in_flight::{InFlightRequests, RequestGuard};
 use middleware::SpotifyApiMiddleware;
 pub use request::*;
 use serde::Deserialize;
@@ -42,6 +44,7 @@ pub(crate) use spotify::{PkceWebApiClient, WebApiClient};
 #[derive(Clone)]
 pub struct AppClient {
     http: reqwest::Client,
+    in_flight: InFlightRequests,
     /// The integrated Spotify client, mainly used for streaming and librespot integration
     spotify: Arc<spotify::Spotify>,
     auth_config: AuthConfig,
@@ -147,6 +150,7 @@ impl AppClient {
         Ok(Self {
             spotify: Arc::new(spotify::Spotify::new()),
             http: reqwest::Client::new(),
+            in_flight: InFlightRequests::default(),
             auth_config,
             api_client,
 
@@ -271,12 +275,17 @@ impl AppClient {
         }
 
         if let Some(state) = state {
-            // reset the application's caches
-            state.data.write().caches = MemoryCaches::new();
+            self.reset_caches(state);
             self.initialize_playback(state, was_playing);
         }
 
         Ok(())
+    }
+
+    fn reset_caches(&self, state: &SharedState) {
+        let mut data = state.data.write();
+        self.in_flight.clear();
+        data.caches = MemoryCaches::new();
     }
 
     /// Check if the current session is valid and if invalid, create a new session
@@ -555,10 +564,11 @@ impl AppClient {
     }
 
     /// Handle a client request
-    pub(crate) async fn handle_request(
+    async fn handle_request(
         &self,
         state: &SharedState,
         request: ClientRequest,
+        guard: Option<RequestGuard>,
     ) -> Result<()> {
         let timer = tokio::time::Instant::now();
 
@@ -670,61 +680,14 @@ impl AppClient {
                 state.data.write().user_data.saved_shows = shows;
             }
             ClientRequest::GetContext(context) => {
-                let uri = context.uri();
-                // Liked tracks must always be refreshed to keep user_data.saved_tracks in sync.
-                let cache_miss = uri != USER_LIKED_TRACKS_URI
-                    && !state.data.read().caches.context.contains_key(&uri);
-                let is_liked = uri == USER_LIKED_TRACKS_URI;
-                if cache_miss || is_liked {
-                    let ctx = match context {
-                        ContextId::Playlist(playlist_id) => {
-                            self.playlist_context(playlist_id).await?
-                        }
-                        ContextId::Album(album_id) => self.album_context(album_id).await?,
-                        ContextId::Artist(artist_id) => self.artist_context(artist_id).await?,
-                        ContextId::Tracks(tracks_id) => match tracks_id.uri.as_str() {
-                            USER_TOP_TRACKS_URI => Context::Tracks {
-                                tracks: self.current_user_top_tracks().await?,
-                                desc: "User's top tracks".to_string(),
-                            },
-                            USER_RECENTLY_PLAYED_TRACKS_URI => Context::Tracks {
-                                tracks: self.current_user_recently_played_tracks().await?,
-                                desc: "User's recently played tracks".to_string(),
-                            },
-                            USER_LIKED_TRACKS_URI => {
-                                let tracks = self.current_user_saved_tracks().await?;
-                                let tracks_hm = tracks
-                                    .iter()
-                                    .map(|t| (t.id.uri(), t.clone()))
-                                    .collect::<HashMap<_, _>>();
-                                store_data_into_file_cache(
-                                    FileCacheKey::SavedTracks,
-                                    &config::get_config().cache_folder,
-                                    &tracks_hm,
-                                )
-                                .context("store user's saved tracks into the cache folder")?;
-                                state.data.write().user_data.saved_tracks = tracks_hm;
-                                Context::Tracks {
-                                    tracks,
-                                    desc: "User's liked tracks".to_string(),
-                                }
-                            }
-                            u if u.starts_with("radio:") => Context::Tracks {
-                                tracks: self.radio_tracks(u["radio:".len()..].to_string()).await?,
-                                desc: tracks_id.kind.clone(),
-                            },
-                            uri => anyhow::bail!("unsupported Tracks context: {uri}"),
-                        },
-                        ContextId::Show(show_id) => self.show_context(show_id).await?,
-                    };
-
-                    state
-                        .data
-                        .write()
-                        .caches
-                        .context
-                        .insert(uri, ctx, *TTL_CACHE_DURATION);
-                }
+                let guard = guard.context("missing context request reservation")?;
+                self.handle_context_request(
+                    state,
+                    &context,
+                    guard,
+                    &config::get_config().cache_folder,
+                )
+                .await?;
             }
             ClientRequest::Search(query) => match self.search(&query).await {
                 Ok(results) => state.data.write().caches.complete_search(query, results),
@@ -821,6 +784,101 @@ impl AppClient {
             timer.elapsed().as_millis()
         );
 
+        Ok(())
+    }
+
+    async fn handle_context_request(
+        &self,
+        state: &SharedState,
+        id: &ContextId,
+        guard: RequestGuard,
+        cache_folder: &Path,
+    ) -> Result<()> {
+        loop {
+            let result = self.load_context(state, id, &guard, cache_folder).await;
+            if !guard.finish_or_repeat() {
+                return result;
+            }
+            if let Err(err) = result {
+                tracing::error!("Failed to load context before pending refresh: {err:#}");
+            }
+        }
+    }
+
+    async fn load_context(
+        &self,
+        state: &SharedState,
+        id: &ContextId,
+        guard: &RequestGuard,
+        cache_folder: &Path,
+    ) -> Result<()> {
+        let uri = id.uri();
+        if uri != USER_LIKED_TRACKS_URI && state.data.read().caches.context.contains_key(&uri) {
+            return Ok(());
+        }
+
+        let mut saved_tracks = None;
+        let context = match id {
+            ContextId::Playlist(id) => self.playlist_context(id.as_ref()).await?,
+            ContextId::Album(id) => self.album_context(id.as_ref()).await?,
+            ContextId::Artist(id) => self.artist_context(id.as_ref()).await?,
+            ContextId::Show(id) => self.show_context(id.as_ref()).await?,
+            ContextId::Tracks(id) => match uri.as_str() {
+                USER_TOP_TRACKS_URI => Context::Tracks {
+                    tracks: self.current_user_top_tracks().await?,
+                    desc: "User's top tracks".to_string(),
+                },
+                USER_RECENTLY_PLAYED_TRACKS_URI => Context::Tracks {
+                    tracks: self.current_user_recently_played_tracks().await?,
+                    desc: "User's recently played tracks".to_string(),
+                },
+                USER_LIKED_TRACKS_URI => {
+                    let tracks = self.current_user_saved_tracks().await?;
+                    if !guard.can_commit() {
+                        return Ok(());
+                    }
+                    let folder = cache_folder.to_owned();
+                    // Stage the large file outside the data lock. Only the current load
+                    // may replace the on-disk cache and both in-memory views.
+                    let (tracks, by_uri, file) =
+                        tokio::task::spawn_blocking(move || -> Result<_> {
+                            let by_uri = tracks
+                                .iter()
+                                .map(|t| (t.id.uri(), t.clone()))
+                                .collect::<HashMap<_, _>>();
+                            let file = tempfile::NamedTempFile::new_in(folder)?;
+                            crate::state::write_file_cache(file.as_file(), &by_uri)?;
+                            Ok((tracks, by_uri, file))
+                        })
+                        .await?
+                        .context("stage user's saved tracks in the cache folder")?;
+                    saved_tracks = Some((by_uri, file));
+                    Context::Tracks {
+                        tracks,
+                        desc: "User's liked tracks".to_string(),
+                    }
+                }
+                u if u.starts_with("radio:") => Context::Tracks {
+                    tracks: self.radio_tracks(u["radio:".len()..].to_string()).await?,
+                    desc: id.kind.clone(),
+                },
+                uri => anyhow::bail!("unsupported Tracks context: {uri}"),
+            },
+        };
+
+        let mut data = state.data.write();
+        if !guard.can_commit() {
+            tracing::debug!(%uri, "Discarded superseded context load");
+            return Ok(());
+        }
+        if let Some((by_uri, file)) = saved_tracks {
+            file.persist(FileCacheKey::SavedTracks.path(cache_folder))
+                .context("store user's saved tracks into the cache folder")?;
+            data.user_data.saved_tracks = by_uri;
+        }
+        data.caches
+            .context
+            .insert(uri, context, *TTL_CACHE_DURATION);
         Ok(())
     }
 
@@ -1326,7 +1384,10 @@ impl AppClient {
             .playlist_add_items(playlist_id.as_ref(), [playable_id.as_ref()], None)
             .await;
         // The removal already succeeded even if adding the item back failed.
-        state.data.write().caches.context.remove(&playlist_id.uri());
+        let uri = playlist_id.uri();
+        let mut data = state.data.write();
+        self.in_flight.invalidate(&RequestKey::Context(uri.clone()));
+        data.caches.context.remove(&uri);
         result.context("add playlist item after removing existing occurrences")?;
         Ok(())
     }
@@ -1347,13 +1408,10 @@ impl AppClient {
         .await?;
 
         // After making a delete request, update the playlist in-memory data stored inside the app caches.
-        if let Some(Context::Playlist { tracks, .. }) = state
-            .data
-            .write()
-            .caches
-            .context
-            .get_mut(&playlist_id.uri())
-        {
+        let uri = playlist_id.uri();
+        let mut data = state.data.write();
+        self.in_flight.invalidate(&RequestKey::Context(uri.clone()));
+        if let Some(Context::Playlist { tracks, .. }) = data.caches.context.get_mut(&uri) {
             tracks.retain(|t| t.id != track_id);
         }
 
@@ -1387,6 +1445,7 @@ impl AppClient {
 
         let uri = playlist_id.uri();
         let mut data = state.data.write();
+        self.in_flight.invalidate(&RequestKey::Context(uri.clone()));
         if let Some(Context::Playlist { tracks, .. }) = data.caches.context.get_mut(&uri) {
             if range_length.unwrap_or(1) != 1
                 || range_start >= tracks.len()
@@ -1430,6 +1489,8 @@ impl AppClient {
         let user_data = &mut state.data.write().user_data;
         match item {
             Item::Track(track) => {
+                self.in_flight
+                    .refresh_if_active(&RequestKey::Context(USER_LIKED_TRACKS_URI.to_owned()));
                 user_data.saved_tracks.insert(track.id.uri(), track);
             }
             Item::Album(album) => user_data.saved_albums.insert(0, album),
@@ -1455,6 +1516,8 @@ impl AppClient {
         let user_data = &mut state.data.write().user_data;
         match id {
             ItemId::Track(id) => {
+                self.in_flight
+                    .refresh_if_active(&RequestKey::Context(USER_LIKED_TRACKS_URI.to_owned()));
                 user_data.saved_tracks.remove(&id.uri());
             }
             ItemId::Album(id) => user_data.saved_albums.retain(|a| a.id != id),
@@ -2123,7 +2186,7 @@ mod tests {
     };
     #[cfg(feature = "streaming")]
     use super::{InactiveDeviceAction, PlayerRequest, RecoveryOutcome};
-    use crate::state::{Context, Item, ItemId, Playlist, Track, TTL_CACHE_DURATION};
+    use crate::state::{Context, ContextId, Item, ItemId, Playlist, Track, TTL_CACHE_DURATION};
     use rspotify::model::{Id, PlayableId, PlayableItem};
     use rspotify::{clients::OAuthClient, model::TrackId};
     #[cfg(feature = "streaming")]
@@ -2257,6 +2320,7 @@ mod tests {
         let state = Arc::new(State::new(false, Arc::default()));
         let client = AppClient {
             http: reqwest::Client::new(),
+            in_flight: super::InFlightRequests::default(),
             spotify: Arc::new(super::spotify::Spotify::new()),
             auth_config: super::AuthConfig::default(),
             api_client: mock_api_client(server).await,
@@ -2279,6 +2343,217 @@ mod tests {
         serde_json::from_value::<rspotify::model::FullPlaylist>(playlist_response())
             .unwrap()
             .into()
+    }
+
+    async fn mock_playlist_load(server: &MockServer, count: u64) {
+        let playlist = playlist_response();
+        for (url, body) in [
+            ("/v1/playlists/mix", &playlist),
+            ("/v1/playlists/mix/items", &playlist["items"]),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(url))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(count)
+                .mount(server)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn context_dispatch_coalesces_slow_loads_by_uri_and_skips_cached_reads() {
+        use rspotify::clients::BaseClient;
+
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        mock_playlist_load(&server, 1).await;
+        let id = ContextId::Playlist(sample_playlist().id);
+        let request = ClientRequest::GetContext(id.clone());
+        let top = ContextId::Tracks(crate::state::USER_TOP_TRACKS_ID.clone());
+        expect_request(
+            &server,
+            "GET",
+            "/v1/me/top/tracks",
+            ResponseTemplate::new(200).set_body_json(&playlist_response()["items"]),
+        )
+        .await;
+
+        // Hold the first API call before it reaches the wire, across two watcher retries.
+        let token = client.get_token();
+        let gate = token.lock().await.unwrap();
+        let first = client.dispatch_request(&state, request.clone()).unwrap();
+        tokio::time::pause();
+        for _ in 0..2 {
+            tokio::time::advance(std::time::Duration::from_secs(6)).await;
+            assert!(client
+                .clone()
+                .dispatch_request(&state, request.clone())
+                .is_none());
+        }
+        tokio::time::resume();
+        let other = client
+            .dispatch_request(&state, ClientRequest::GetContext(top.clone()))
+            .unwrap();
+        drop(gate);
+        first.await.unwrap();
+        other.await.unwrap();
+        assert!(state.data.read().caches.context.contains_key(&id.uri()));
+        assert!(state.data.read().caches.context.contains_key(&top.uri()));
+        client
+            .dispatch_request(&state, request)
+            .unwrap()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_dispatch_retries_after_cancellation_and_failure() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let id = ContextId::Playlist(sample_playlist().id);
+        let request = ClientRequest::GetContext(id.clone());
+        let cancelled = client.dispatch_request(&state, request.clone()).unwrap();
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+
+        expect_request(
+            &server,
+            "GET",
+            "/v1/playlists/mix",
+            ResponseTemplate::new(500),
+        )
+        .await;
+        client
+            .dispatch_request(&state, request.clone())
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(!state.data.read().caches.context.contains_key(&id.uri()));
+        mock_playlist_load(&server, 1).await;
+        client
+            .dispatch_request(&state, request)
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(state.data.read().caches.context.contains_key(&id.uri()));
+    }
+
+    #[tokio::test]
+    async fn context_replacement_survives_obsolete_completion_after_edit_or_reset() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        mock_playlist_load(&server, 4).await;
+        let playlist = sample_playlist();
+        let request = ClientRequest::GetContext(ContextId::Playlist(playlist.id.clone()));
+        let key = request.dedup_key().unwrap();
+        for reset in [false, true] {
+            let old = client.in_flight.try_begin(key.clone()).unwrap();
+            if reset {
+                client.reset_caches(&state);
+            } else {
+                expect_request(
+                    &server,
+                    "DELETE",
+                    "/v1/playlists/mix/items",
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"snapshot_id": "removed"})),
+                )
+                .await;
+                client
+                    .delete_track_from_playlist(
+                        &state,
+                        playlist.id.as_ref(),
+                        TrackId::from_id("first").unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let new = client.in_flight.try_begin(key.clone()).unwrap();
+            client
+                .handle_request(&state, request.clone(), Some(old))
+                .await
+                .unwrap();
+            assert!(!state
+                .data
+                .read()
+                .caches
+                .context
+                .contains_key(&playlist.id.uri()));
+            assert!(client.in_flight.try_begin(key.clone()).is_none());
+            client
+                .handle_request(&state, request.clone(), Some(new))
+                .await
+                .unwrap();
+            assert!(state
+                .data
+                .read()
+                .caches
+                .context
+                .contains_key(&playlist.id.uri()));
+        }
+    }
+
+    #[tokio::test]
+    async fn liked_context_coalesces_pending_refresh_and_publishes_only_current_data() {
+        use crate::state::{load_data_from_file_cache, FileCacheKey, USER_LIKED_TRACKS_ID};
+
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let id = ContextId::Tracks(USER_LIKED_TRACKS_ID.clone());
+        let request = ClientRequest::GetContext(id.clone());
+        let key = request.dedup_key().unwrap();
+        let mut page = playlist_response()["items"].clone();
+        for track in ["initial", "invalidated", "superseded", "latest"] {
+            page["items"] = serde_json::json!([{
+                "added_at": "2026-01-01T00:00:00Z",
+                "track": {
+                    "id": track, "name": track, "type": "track", "artists": [], "is_local": false,
+                    "track_number": 1, "disc_number": 1, "duration_ms": 60000, "explicit": false,
+                    "external_urls": {}, "album": rspotify::model::SimplifiedAlbum::default()
+                }
+            }]);
+            expect_request(
+                &server,
+                "GET",
+                "/v1/me/tracks",
+                ResponseTemplate::new(200).set_body_json(&page),
+            )
+            .await;
+        }
+        let assert_saved = |expected: &str| {
+            let data = state.data.read();
+            let track = &data.context_tracks(&id).unwrap()[0];
+            assert_eq!(track.name, expected);
+            assert!(data.user_data.is_liked_track(track));
+            let disk: std::collections::HashMap<String, Track> =
+                load_data_from_file_cache(FileCacheKey::SavedTracks, dir.path()).unwrap();
+            assert_eq!(disk[&track.id.uri()].name, expected);
+        };
+        let begin = || client.in_flight.try_begin(key.clone()).unwrap();
+        client
+            .handle_context_request(&state, &id, begin(), dir.path())
+            .await
+            .unwrap();
+        assert_saved("initial");
+
+        let obsolete = begin();
+        client.in_flight.invalidate(&key);
+        client
+            .handle_context_request(&state, &id, obsolete, dir.path())
+            .await
+            .unwrap();
+        assert_saved("initial");
+
+        let refresh = begin();
+        for _ in 0..3 {
+            assert!(client.dispatch_request(&state, request.clone()).is_none());
+        }
+        client
+            .handle_context_request(&state, &id, refresh, dir.path())
+            .await
+            .unwrap();
+        assert_saved("latest");
     }
 
     async fn expect_request(
@@ -2312,7 +2587,7 @@ mod tests {
             collab: false,
             desc: String::new(),
         };
-        client.handle_request(&state, request).await.unwrap();
+        client.handle_request(&state, request, None).await.unwrap();
         let data = state.data.read();
         assert!(data.user_data.is_followed_playlist(&sample_playlist()));
     }
