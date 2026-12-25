@@ -162,29 +162,30 @@ impl AppClient {
     /// Initialize the application's playback upon creating a new session or during startup.
     ///
     /// `resume` controls whether playback should be (re)started on the device we connect to.
-    pub fn initialize_playback(&self, state: &SharedState, resume: bool) {
+    fn initialize_playback(
+        &self,
+        state: &SharedState,
+        resume: bool,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::task::spawn({
             let client = self.clone();
             let state = state.clone();
             async move {
-                // The main playback initialization logic is simple:
-                // if there is no playback, connect to an available device
-                //
-                // However, because it takes time for Spotify server to show up new changes,
-                // a retry logic is implemented to ensure the application's state is properly initialized
                 let max_retries = 3;
                 for i in 0..max_retries {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    // Only retries need to wait for Spotify to register the device.
+                    if i > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
 
                     if let Err(err) = client.retrieve_current_playback(&state, false).await {
                         tracing::error!("Failed to retrieve current playback: {err:#}");
                         return;
                     }
 
-                    // if playback exists, don't connect to a new device
                     if state.player.read().playback.is_some() {
                         tracing::info!("Playback already exists, skipping device connection.");
-                        continue;
+                        break;
                     }
 
                     let id = match client.find_available_device(&state).await {
@@ -225,7 +226,7 @@ impl AppClient {
                     }
                 }
             }
-        });
+        })
     }
 
     /// Create a new client session
@@ -2392,6 +2393,29 @@ mod tests {
             currently_playing_type: rspotify::model::CurrentlyPlayingType::Track,
             actions: rspotify::model::Actions::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn startup_finds_existing_playback_without_waiting_or_polling_again() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        expect_request(
+            &server,
+            "GET",
+            "/v1/me/player",
+            ResponseTemplate::new(200).set_body_json(local_playback()),
+        )
+        .await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.initialize_playback(&state, false),
+        )
+        .await
+        .expect("existing playback should be available before the first retry")
+        .unwrap();
+        assert!(state.player.read().buffered_playback.is_some());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
