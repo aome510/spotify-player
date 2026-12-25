@@ -508,11 +508,9 @@ async fn handle_playlist_request(client: &AppClient, command: PlaylistCommand) -
         }
         PlaylistCommand::Delete { id } => {
             let following = client
-                .library_contains([LibraryId::Playlist(id.clone())])
+                .is_in_library(LibraryId::Playlist(id.as_ref()))
                 .await
-                .context(format!("Could not find playlist '{}'", id.id()))?
-                .pop()
-                .unwrap();
+                .with_context(|| format!("Could not find playlist '{}'", id.id()))?;
 
             // Won't delete if not following
             if following {
@@ -592,10 +590,8 @@ async fn handle_playlist_request(client: &AppClient, command: PlaylistCommand) -
                 }
 
                 let pl_follow = client
-                    .library_contains([LibraryId::Playlist(to_id.as_ref())])
-                    .await?
-                    .pop()
-                    .unwrap();
+                    .is_in_library(LibraryId::Playlist(to_id.as_ref()))
+                    .await?;
 
                 if pl_follow {
                     for i in to_dir.read_dir()? {

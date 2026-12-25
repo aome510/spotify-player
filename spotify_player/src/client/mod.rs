@@ -15,7 +15,7 @@ use crate::{
     },
 };
 
-use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use anyhow::Result;
@@ -788,14 +788,22 @@ impl AppClient {
                 collab,
                 desc,
             } => {
-                let user_id = state
+                let cached_id = state
                     .data
                     .read()
                     .user_data
                     .user
                     .as_ref()
-                    .map(|u| u.id.clone())
-                    .unwrap();
+                    .map(|u| u.id.clone());
+                let user_id = match cached_id {
+                    Some(id) => id,
+                    None => {
+                        self.current_user()
+                            .await
+                            .context("get user for playlist creation")?
+                            .id
+                    }
+                };
                 self.create_new_playlist(
                     state,
                     user_id,
@@ -1314,12 +1322,12 @@ impl AppClient {
         )
         .await?;
 
-        self.playlist_add_items(playlist_id.as_ref(), [playable_id.as_ref()], None)
-            .await?;
-
-        // After adding a new track to a playlist, remove the cache of that playlist to force refetching new data
+        let result = self
+            .playlist_add_items(playlist_id.as_ref(), [playable_id.as_ref()], None)
+            .await;
+        // The removal already succeeded even if adding the item back failed.
         state.data.write().caches.context.remove(&playlist_id.uri());
-
+        result.context("add playlist item after removing existing occurrences")?;
         Ok(())
     }
 
@@ -1377,14 +1385,17 @@ impl AppClient {
         )
         .await?;
 
-        // After making a reorder request, update the playlist in-memory data stored inside the app caches.
-        if let Some(Context::Playlist { tracks, .. }) = state
-            .data
-            .write()
-            .caches
-            .context
-            .get_mut(&playlist_id.uri())
-        {
+        let uri = playlist_id.uri();
+        let mut data = state.data.write();
+        if let Some(Context::Playlist { tracks, .. }) = data.caches.context.get_mut(&uri) {
+            if range_length.unwrap_or(1) != 1
+                || range_start >= tracks.len()
+                || insert_index >= tracks.len()
+            {
+                tracing::warn!(%uri, "Cannot apply playlist reorder to cached tracks; invalidating context");
+                data.caches.context.remove(&uri);
+                return Ok(());
+            }
             let track = tracks.remove(range_start);
             tracks.insert(insert_index, track);
         }
@@ -1392,141 +1403,67 @@ impl AppClient {
         Ok(())
     }
 
-    /// Add a Spotify item to current user's library.
+    pub(crate) async fn is_in_library(&self, id: LibraryId<'_>) -> Result<bool> {
+        let result = self.library_contains([id]).await?;
+        let [contains] = result.as_slice() else {
+            anyhow::bail!(
+                "Expected one library membership result, received {}",
+                result.len()
+            );
+        };
+        Ok(*contains)
+    }
+
     async fn add_to_library(&self, state: &SharedState, item: Item) -> Result<()> {
-        // Before adding new item, checks if that item already exists in the library to avoid adding a duplicated item.
+        let id = match &item {
+            Item::Track(track) => LibraryId::Track(track.id.as_ref()),
+            Item::Album(album) => LibraryId::Album(album.id.as_ref()),
+            Item::Artist(artist) => LibraryId::Artist(artist.id.as_ref()),
+            Item::Playlist(playlist) => LibraryId::Playlist(playlist.id.as_ref()),
+            Item::Show(show) => LibraryId::Show(show.id.as_ref()),
+        };
+        if self.is_in_library(id.as_ref()).await? {
+            return Ok(());
+        }
+        self.library_add([id]).await?;
+
+        let user_data = &mut state.data.write().user_data;
         match item {
             Item::Track(track) => {
-                let contains = self
-                    .library_contains([LibraryId::Track(track.id.as_ref())])
-                    .await?;
-                if !contains[0] {
-                    self.library_add([LibraryId::Track(track.id.as_ref())])
-                        .await?;
-                    // update the in-memory `user_data`
-                    state
-                        .data
-                        .write()
-                        .user_data
-                        .saved_tracks
-                        .insert(track.id.uri(), track);
-                }
+                user_data.saved_tracks.insert(track.id.uri(), track);
             }
-            Item::Album(album) => {
-                let contains = self
-                    .library_contains([LibraryId::Album(album.id.as_ref())])
-                    .await?;
-                if !contains[0] {
-                    self.library_add([LibraryId::Album(album.id.as_ref())])
-                        .await?;
-                    // update the in-memory `user_data`
-                    state.data.write().user_data.saved_albums.insert(0, album);
-                }
-            }
-            Item::Artist(artist) => {
-                let follows = self
-                    .library_contains([LibraryId::Artist(artist.id.as_ref())])
-                    .await?;
-                if !follows[0] {
-                    self.library_add([LibraryId::Artist(artist.id.as_ref())])
-                        .await?;
-                    // update the in-memory `user_data`
-                    state
-                        .data
-                        .write()
-                        .user_data
-                        .followed_artists
-                        .insert(0, artist);
-                }
-            }
-            Item::Playlist(playlist) => {
-                let user_id = state
-                    .data
-                    .read()
-                    .user_data
-                    .user
-                    .as_ref()
-                    .map(|u| u.id.clone());
-
-                if let Some(_user_id) = user_id {
-                    let follows = self
-                        .library_contains([LibraryId::Playlist(playlist.id.as_ref())])
-                        .await?;
-                    if !follows[0] {
-                        self.library_add([LibraryId::Playlist(playlist.id.as_ref())])
-                            .await?;
-                        // update the in-memory `user_data`
-                        state
-                            .data
-                            .write()
-                            .user_data
-                            .playlists
-                            .insert(0, PlaylistFolderItem::Playlist(playlist));
-                    }
-                }
-            }
-            Item::Show(show) => {
-                let follows = self
-                    .library_contains([LibraryId::Show(show.id.as_ref())])
-                    .await?;
-                if !follows[0] {
-                    self.library_add([LibraryId::Show(show.id.as_ref())])
-                        .await?;
-                    // update the in-memory `user_data`
-                    state.data.write().user_data.saved_shows.insert(0, show);
-                }
-            }
+            Item::Album(album) => user_data.saved_albums.insert(0, album),
+            Item::Artist(artist) => user_data.followed_artists.insert(0, artist),
+            Item::Playlist(playlist) => user_data
+                .playlists
+                .insert(0, PlaylistFolderItem::Playlist(playlist)),
+            Item::Show(show) => user_data.saved_shows.insert(0, show),
         }
         Ok(())
     }
 
-    // Delete a Spotify item from user's library
     async fn delete_from_library(&self, state: &SharedState, id: ItemId) -> Result<()> {
+        let library_id = match &id {
+            ItemId::Track(id) => LibraryId::Track(id.as_ref()),
+            ItemId::Album(id) => LibraryId::Album(id.as_ref()),
+            ItemId::Artist(id) => LibraryId::Artist(id.as_ref()),
+            ItemId::Playlist(id) => LibraryId::Playlist(id.as_ref()),
+            ItemId::Show(id) => LibraryId::Show(id.as_ref()),
+        };
+        self.library_remove([library_id]).await?;
+
+        let user_data = &mut state.data.write().user_data;
         match id {
             ItemId::Track(id) => {
-                let uri = id.uri();
-                self.library_remove([LibraryId::Track(id)]).await?;
-                state.data.write().user_data.saved_tracks.remove(&uri);
+                user_data.saved_tracks.remove(&id.uri());
             }
-            ItemId::Album(id) => {
-                state
-                    .data
-                    .write()
-                    .user_data
-                    .saved_albums
-                    .retain(|a| a.id != id);
-                self.library_remove([LibraryId::Album(id)]).await?;
-            }
-            ItemId::Artist(id) => {
-                state
-                    .data
-                    .write()
-                    .user_data
-                    .followed_artists
-                    .retain(|a| a.id != id);
-                self.library_remove([LibraryId::Artist(id)]).await?;
-            }
-            ItemId::Playlist(id) => {
-                state
-                    .data
-                    .write()
-                    .user_data
-                    .playlists
-                    .retain(|item| match item {
-                        PlaylistFolderItem::Playlist(p) => p.id != id,
-                        PlaylistFolderItem::Folder(_) => true,
-                    });
-                self.library_remove([LibraryId::Playlist(id)]).await?;
-            }
-            ItemId::Show(id) => {
-                state
-                    .data
-                    .write()
-                    .user_data
-                    .saved_shows
-                    .retain(|s| s.id != id);
-                self.library_remove([LibraryId::Show(id)]).await?;
-            }
+            ItemId::Album(id) => user_data.saved_albums.retain(|a| a.id != id),
+            ItemId::Artist(id) => user_data.followed_artists.retain(|a| a.id != id),
+            ItemId::Playlist(id) => user_data.playlists.retain(|item| match item {
+                PlaylistFolderItem::Playlist(p) => p.id != id,
+                PlaylistFolderItem::Folder(_) => true,
+            }),
+            ItemId::Show(id) => user_data.saved_shows.retain(|s| s.id != id),
         }
         Ok(())
     }
@@ -1831,116 +1768,64 @@ impl AppClient {
             track_or_episode.clone()
         };
 
-        // retrieve current artist for genres if not in cache
-        let curr_artist = match &curr_item {
-            rspotify::model::PlayableItem::Track(full_track) => {
-                let cached = state
-                    .data
-                    .read()
-                    .caches
-                    .genres
-                    .contains_key(&full_track.artists[0].name);
-
-                if cached {
-                    None
-                } else {
-                    match &full_track.artists[0].id {
-                        Some(id) => self.artist(id.clone()).await.ok(),
-                        None => None,
+        let url = match &curr_item {
+            rspotify::model::PlayableItem::Track(track) => {
+                if let Some(id) = track
+                    .artists
+                    .first()
+                    .filter(|a| !state.data.read().caches.genres.contains_key(&a.name))
+                    .and_then(|a| a.id.as_ref())
+                {
+                    #[allow(deprecated)]
+                    match self.artist(id.as_ref()).await {
+                        Ok(artist) if !artist.genres.is_empty() => {
+                            state.data.write().caches.genres.insert(
+                                artist.name,
+                                artist.genres,
+                                *TTL_CACHE_DURATION,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!("Failed to retrieve artist genres: {err:#}"),
                     }
                 }
-            }
-            rspotify::model::PlayableItem::Episode(_)
-            | rspotify::model::PlayableItem::Unknown(_) => None,
-        };
-
-        if let Some(artist) = curr_artist {
-            #[allow(deprecated)]
-            if !artist.genres.is_empty() {
-                state.data.write().caches.genres.insert(
-                    artist.name,
-                    artist.genres,
-                    *TTL_CACHE_DURATION,
-                );
-            }
-        }
-
-        let url = match curr_item {
-            rspotify::model::PlayableItem::Track(ref track) => {
                 crate::utils::get_track_album_image_url(track)
-                    .ok_or(anyhow::anyhow!("missing image"))?
             }
-            rspotify::model::PlayableItem::Episode(ref episode) => {
+            rspotify::model::PlayableItem::Episode(episode) => {
                 crate::utils::get_episode_show_image_url(episode)
-                    .ok_or(anyhow::anyhow!("missing image"))?
             }
             rspotify::model::PlayableItem::Unknown(_) => return Ok(()),
         };
 
-        let filename = (match curr_item {
-            rspotify::model::PlayableItem::Track(ref track) => {
-                format!(
-                    "{}-{}-cover-{}.jpg",
-                    track.album.name,
-                    track.album.artists.first().unwrap().name,
-                    // first 6 characters of the album's id
-                    &track.album.id.as_ref().unwrap().id()[..6]
-                )
+        let cache_dir = configs
+            .app_config
+            .enable_cover_image_cache
+            .then(|| configs.cache_folder.join("image"));
+        #[cfg_attr(not(feature = "notify"), allow(unused_variables))]
+        let cover_path = if let Some(url) = url {
+            match self.load_cover(state, url, cache_dir.as_deref()).await {
+                Ok(path) => path,
+                Err(err) => {
+                    tracing::warn!("Failed to load playback cover: {err:#}");
+                    None
+                }
             }
-            #[allow(deprecated)]
-            rspotify::model::PlayableItem::Episode(ref episode) => {
-                format!(
-                    "{}-{}-cover-{}.jpg",
-                    episode.show.name,
-                    episode.show.publisher,
-                    // first 6 characters of the show's id
-                    &episode.show.id.as_ref().id()[..6]
-                )
-            }
-            rspotify::model::PlayableItem::Unknown(_) => return Ok(()),
-        })
-        .replace('/', ""); // remove invalid characters from the file's name
-        let path = configs.cache_folder.join("image").join(filename);
+        } else {
+            None
+        };
 
-        if configs.app_config.enable_cover_image_cache {
-            self.retrieve_image(url, &path, true).await?;
-        }
-
-        #[cfg(feature = "image")]
-        if !state.data.read().caches.images.contains_key(url) {
-            let bytes = self.retrieve_image(url, &path, false).await?;
-
-            #[cfg(not(feature = "pixelate"))]
-            let image =
-                image::load_from_memory(&bytes).context("Failed to load image from memory")?;
-            #[cfg(feature = "pixelate")]
-            let mut image =
-                image::load_from_memory(&bytes).context("Failed to load image from memory")?;
-
-            #[cfg(feature = "pixelate")]
-            {
-                Self::pixelate_image(&mut image);
-            }
-
-            state
-                .data
-                .write()
-                .caches
-                .images
-                .insert(url.to_owned(), image, *TTL_CACHE_DURATION);
-        }
-
-        // notify user about the playback's change if any
-        #[cfg(all(feature = "notify", feature = "streaming"))]
-        if configs.app_config.enable_notify
-            && (!configs.app_config.notify_streaming_only || self.stream_conn.lock().is_some())
-        {
-            Self::notify_new_playback(&curr_item, &path)?;
-        }
-
-        #[cfg(all(feature = "notify", not(feature = "streaming")))]
+        #[cfg(feature = "notify")]
         if configs.app_config.enable_notify {
-            Self::notify_new_playback(&curr_item, &path)?;
+            #[cfg(feature = "streaming")]
+            if configs.app_config.notify_streaming_only && self.stream_conn.lock().is_none() {
+                return Ok(());
+            }
+            tokio::task::spawn_blocking(move || {
+                Self::playback_notification(&curr_item, cover_path.as_deref())
+                    .show()
+                    .map(|_| ())
+            })
+            .await??;
         }
 
         Ok(())
@@ -1982,10 +1867,10 @@ impl AppClient {
 
     #[cfg(feature = "notify")]
     /// Create a notification for a new playback
-    fn notify_new_playback(
+    fn playback_notification(
         playable: &rspotify::model::PlayableItem,
-        cover_img_path: &std::path::Path,
-    ) -> Result<()> {
+        cover_img_path: Option<&Path>,
+    ) -> notify_rust::Notification {
         let mut n = notify_rust::Notification::new();
 
         let re = regex::Regex::new(r"\{.*?\}").unwrap();
@@ -2046,8 +1931,8 @@ impl AppClient {
             .body(&get_text_from_format_str(
                 &configs.app_config.notify_format.body,
             ));
-        if cover_img_path.exists() {
-            n.icon(cover_img_path.to_str().context("valid cover_img_path")?);
+        if let Some(path) = cover_img_path.and_then(Path::to_str) {
+            n.icon(path);
         }
         if configs.app_config.notify_timeout_in_secs > 0 {
             n.timeout(std::time::Duration::from_secs(
@@ -2059,42 +1944,92 @@ impl AppClient {
             use notify_rust::Hint;
             n.hint(Hint::Transient(true));
         }
-        n.show()?;
-
-        Ok(())
+        n
     }
 
-    /// Retrieve an image from a `url` or a cached `path`.
-    /// If `saved` is specified, the retrieved image is saved to the cached `path`.
-    async fn retrieve_image(
+    /// Populate the enabled cover caches and return the on-disk icon, if available.
+    async fn load_cover(
         &self,
+        #[cfg_attr(not(feature = "image"), allow(unused_variables))] state: &SharedState,
         url: &str,
-        path: &std::path::Path,
-        saved: bool,
-    ) -> Result<Vec<u8>> {
-        if path.exists() {
-            tracing::debug!("Retrieving image from file: {}", path.display());
-            return Ok(std::fs::read(path)?);
+        cache_dir: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use sha2::{Digest as _, Sha256};
+
+        let path = cache_dir.map(|dir| {
+            let key = URL_SAFE_NO_PAD.encode(Sha256::digest(url));
+            dir.join(format!("{key}.jpg"))
+        });
+        #[cfg(feature = "image")]
+        let needs_image = !state.data.read().caches.images.contains_key(url);
+        #[cfg(not(feature = "image"))]
+        let needs_image = false;
+
+        let cached = match &path {
+            None if !needs_image => return Ok(None),
+            None => None,
+            Some(path) if !needs_image => {
+                if tokio::fs::try_exists(path).await? {
+                    return Ok(Some(path.clone()));
+                }
+                None
+            }
+            Some(path) => match tokio::fs::read(path).await {
+                Ok(bytes) => Some(bytes),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    tracing::warn!("Failed to read cached cover {}: {err:#}", path.display());
+                    None
+                }
+            },
+        };
+        let downloaded = cached.is_none();
+        let bytes = match cached {
+            Some(bytes) => bytes,
+            None => self
+                .http
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?
+                .to_vec(),
+        };
+
+        #[cfg(feature = "image")]
+        let bytes = if needs_image {
+            let (image, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let image = image::load_from_memory(&bytes).context("decode playback cover")?;
+                #[cfg(feature = "pixelate")]
+                let image = {
+                    let mut image = image;
+                    Self::pixelate_image(&mut image);
+                    image
+                };
+                Ok((image, bytes))
+            })
+            .await??;
+            state
+                .data
+                .write()
+                .caches
+                .images
+                .insert(url.to_owned(), image, *TTL_CACHE_DURATION);
+            bytes
+        } else {
+            bytes
+        };
+
+        if let Some(path) = &path {
+            if downloaded {
+                tokio::fs::write(path, bytes)
+                    .await
+                    .with_context(|| format!("save playback cover to {}", path.display()))?;
+            }
         }
-
-        tracing::info!("Retrieving image from url: {url}");
-
-        let bytes = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("get image from url {url}"))?
-            .bytes()
-            .await?;
-
-        if saved {
-            tracing::info!("Saving the retrieved image into {}", path.display());
-            let mut file = std::fs::File::create(path)?;
-            file.write_all(&bytes)?;
-        }
-
-        Ok(bytes.to_vec())
+        Ok(path)
     }
 
     #[cfg(feature = "pixelate")]
@@ -2183,11 +2118,13 @@ enum RecoveryOutcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_not_found_error, move_seed_track_to_front, spotify::tests::client, WebApiClient,
+        is_not_found_error, move_seed_track_to_front, spotify::tests::client, AppClient,
+        ClientRequest, SharedState, WebApiClient,
     };
     #[cfg(feature = "streaming")]
-    use super::{AppClient, InactiveDeviceAction, PlayerRequest, RecoveryOutcome, SharedState};
-    use crate::state::Track;
+    use super::{InactiveDeviceAction, PlayerRequest, RecoveryOutcome};
+    use crate::state::{Context, Item, ItemId, Playlist, Track, TTL_CACHE_DURATION};
+    use rspotify::model::{Id, PlayableId, PlayableItem};
     use rspotify::{clients::OAuthClient, model::TrackId};
     #[cfg(feature = "streaming")]
     use wiremock::matchers::{body_json, query_param};
@@ -2196,7 +2133,6 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
     };
 
-    #[cfg(feature = "streaming")]
     fn sample_device(id: Option<&str>, is_active: bool) -> rspotify::model::Device {
         serde_json::from_value(serde_json::json!({
             "id": id,
@@ -2313,8 +2249,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "streaming")]
-    async fn mock_player(server: &MockServer) -> (AppClient, SharedState, String) {
+    async fn mock_app(server: &MockServer) -> (AppClient, SharedState) {
         use crate::{config, state::State};
         use std::sync::Arc;
 
@@ -2325,8 +2260,321 @@ mod tests {
             spotify: Arc::new(super::spotify::Spotify::new()),
             auth_config: super::AuthConfig::default(),
             api_client: mock_api_client(server).await,
+            #[cfg(feature = "streaming")]
             stream_conn: Arc::default(),
         };
+        (client, state)
+    }
+
+    fn playlist_response() -> serde_json::Value {
+        serde_json::json!({
+            "name": "mix", "id": "mix", "collaborative": false, "snapshot_id": "before",
+            "owner": {"id": "user", "href": "", "external_urls": {}},
+            "href": "", "external_urls": {}, "followers": {"total": 0}, "images": [],
+            "items": {"href": "", "items": [], "limit": 50, "offset": 0, "total": 0}
+        })
+    }
+
+    fn sample_playlist() -> Playlist {
+        serde_json::from_value::<rspotify::model::FullPlaylist>(playlist_response())
+            .unwrap()
+            .into()
+    }
+
+    async fn expect_request(
+        server: &MockServer,
+        verb: &'static str,
+        endpoint: &str,
+        response: ResponseTemplate,
+    ) {
+        Mock::given(method(verb))
+            .and(path(endpoint))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn create_playlist_before_user_loads() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let playlist = playlist_response();
+        let user = ResponseTemplate::new(200).set_body_json(&playlist["owner"]);
+        expect_request(&server, "GET", "/v1/me/", user).await;
+        let created = ResponseTemplate::new(201).set_body_json(playlist);
+        expect_request(&server, "POST", "/v1/me/playlists", created).await;
+
+        let request = ClientRequest::CreatePlaylist {
+            playlist_name: "mix".into(),
+            public: false,
+            collab: false,
+            desc: String::new(),
+        };
+        client.handle_request(&state, request).await.unwrap();
+        let data = state.data.read();
+        assert!(data.user_data.is_followed_playlist(&sample_playlist()));
+    }
+
+    #[tokio::test]
+    async fn playlist_follow_needs_no_cached_user_and_unfollow_requires_success() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let playlist = sample_playlist();
+        let absent = ResponseTemplate::new(200).set_body_json([false]);
+        expect_request(&server, "GET", "/v1/me/library/contains", absent).await;
+        expect_request(&server, "PUT", "/v1/me/library", ResponseTemplate::new(204)).await;
+
+        client
+            .add_to_library(&state, Item::Playlist(playlist.clone()))
+            .await
+            .unwrap();
+        assert!(state.data.read().user_data.is_followed_playlist(&playlist));
+        for (status, success) in [(429, false), (204, true)] {
+            expect_request(
+                &server,
+                "DELETE",
+                "/v1/me/library",
+                ResponseTemplate::new(status),
+            )
+            .await;
+            let id = ItemId::Playlist(playlist.id.clone());
+            assert_eq!(
+                client.delete_from_library(&state, id).await.is_ok(),
+                success
+            );
+            assert_eq!(
+                state.data.read().user_data.is_followed_playlist(&playlist),
+                !success
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_membership_result_does_not_trigger_a_write() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let empty = ResponseTemplate::new(200).set_body_json(Vec::<bool>::new());
+        expect_request(&server, "GET", "/v1/me/library/contains", empty).await;
+        let result = client
+            .add_to_library(&state, Item::Track(sample_track("track", "song")))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    fn cache_playlist(state: &SharedState, playlist: &Playlist) {
+        let tracks = vec![
+            sample_track("first", "first"),
+            sample_track("second", "second"),
+        ];
+        state.data.write().caches.context.insert(
+            playlist.id.uri(),
+            Context::Playlist {
+                playlist: playlist.clone(),
+                tracks,
+            },
+            *TTL_CACHE_DURATION,
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_playlist_add_invalidates_only_after_successful_removal() {
+        for removed in [false, true] {
+            let server = MockServer::start().await;
+            let (client, state) = mock_app(&server).await;
+            let playlist = sample_playlist();
+            cache_playlist(&state, &playlist);
+            let response = ResponseTemplate::new(if removed { 200 } else { 403 })
+                .set_body_json(serde_json::json!({"snapshot_id": "removed"}));
+            expect_request(&server, "DELETE", "/v1/playlists/mix/items", response).await;
+            Mock::given(method("POST"))
+                .and(path("/v1/playlists/mix/items"))
+                .respond_with(ResponseTemplate::new(429))
+                .expect(u64::from(removed))
+                .mount(&server)
+                .await;
+            let track = PlayableId::Track(TrackId::from_id("first").unwrap());
+            assert!(client
+                .add_item_to_playlist(&state, playlist.id.as_ref(), track)
+                .await
+                .is_err());
+            let data = state.data.read();
+            assert_eq!(
+                data.caches.context.contains_key(&playlist.id.uri()),
+                !removed
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reorder_updates_valid_cache_and_evicts_inconsistent_ranges() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let playlist = sample_playlist();
+        Mock::given(method("PUT"))
+            .and(path("/v1/playlists/mix/items"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"snapshot_id": "moved"})),
+            )
+            .mount(&server)
+            .await;
+        for (from, to, length) in [
+            (0, 1, None),
+            (1, 0, None),
+            (2, 1, None),
+            (1, 2, None),
+            (0, 1, Some(2)),
+        ] {
+            cache_playlist(&state, &playlist);
+            client
+                .reorder_playlist_items(&state, playlist.id.as_ref(), to, from, length, None)
+                .await
+                .unwrap();
+            let data = state.data.read();
+            let cached = data.caches.context.get(&playlist.id.uri());
+            if from == 2 || to == 2 || length.is_some() {
+                assert!(cached.is_none());
+            } else {
+                let Some(Context::Playlist { tracks, .. }) = cached else {
+                    panic!("missing playlist")
+                };
+                assert_eq!(tracks[0].name, "second");
+                assert_eq!(tracks[1].name, "first");
+            }
+        }
+    }
+
+    pub(super) fn local_playback() -> rspotify::model::CurrentPlaybackContext {
+        let track = serde_json::from_value(serde_json::json!({
+            "name": "Local song", "type": "track", "is_local": true, "artists": [],
+            "track_number": 1, "disc_number": 1, "duration_ms": 60000, "explicit": false,
+            "external_urls": {}, "album": rspotify::model::SimplifiedAlbum::default()
+        }))
+        .unwrap();
+        rspotify::model::CurrentPlaybackContext {
+            device: sample_device(Some("local"), true),
+            repeat_state: rspotify::model::RepeatState::Off,
+            shuffle_state: false,
+            context: None,
+            timestamp: chrono::Utc::now(),
+            progress: None,
+            is_playing: true,
+            item: Some(PlayableItem::Track(track)),
+            currently_playing_type: rspotify::model::CurrentlyPlayingType::Track,
+            actions: rspotify::model::Actions::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_track_metadata_does_not_require_cover_art() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        state.player.write().playback = Some(local_playback());
+        client.handle_new_playback_event(&state).await.unwrap();
+        #[cfg(feature = "notify")]
+        {
+            let player = state.player.read();
+            let n = AppClient::playback_notification(player.currently_playing().unwrap(), None);
+            assert!(n.summary.contains("Local song"));
+            assert_eq!(n.icon, "");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cover_http_errors_are_not_cached() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = client
+            .load_cover(&state, &server.uri(), Some(dir.path()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    fn cover_bytes() -> Vec<u8> {
+        use base64::Engine as _;
+        // 1x1 PNG, including for builds without the image crate.
+        base64::engine::general_purpose::STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        ).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cover_download_is_reused_across_playbacks() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("{}/cover", server.uri());
+        let bytes = cover_bytes();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            let file = client
+                .load_cover(&state, &url, Some(dir.path()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(std::fs::read(file).unwrap(), bytes);
+            #[cfg(feature = "image")]
+            assert!(state.data.write().caches.images.remove(&url).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_disk_cache_only_downloads_for_rendering() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let url = server.uri();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(cover_bytes()))
+            .expect(u64::from(cfg!(feature = "image")))
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            assert!(client
+                .load_cover(&state, &url, None)
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[cfg(feature = "image")]
+    #[tokio::test]
+    async fn failed_disk_write_keeps_decoded_image() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let url = server.uri();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(cover_bytes()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(client
+            .load_cover(&state, &url, Some(&dir.path().join("missing")))
+            .await
+            .is_err());
+        assert!(state.data.read().caches.images.contains_key(&url));
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn mock_player(server: &MockServer) -> (AppClient, SharedState, String) {
+        let (client, state) = mock_app(server).await;
         let session = client.auth_config.session();
         let device_id = session.device_id().to_string();
         client.spotify.set_session(session).await;

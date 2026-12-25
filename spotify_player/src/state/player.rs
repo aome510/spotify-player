@@ -65,7 +65,7 @@ impl PlayerState {
         match self.playback {
             None => None,
             Some(ref playback) => {
-                let progress = playback.progress.unwrap()
+                let progress = playback.progress?
                     + if playback.is_playing {
                         chrono::Duration::from_std(
                             self.playback_last_updated_time.unwrap().elapsed(),

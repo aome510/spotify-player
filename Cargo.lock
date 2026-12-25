@@ -5932,6 +5932,7 @@ dependencies = [
  "spotify-player-librespot-metadata",
  "spotify-player-librespot-playback",
  "spotify-player-rspotify",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",

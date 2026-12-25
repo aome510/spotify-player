@@ -548,10 +548,14 @@ pub fn set_config(configs: Configs) {
         .expect("configs should be initialized only once");
 }
 
-#[cfg(all(test, feature = "streaming"))]
+#[cfg(test)]
 pub fn init_test_config() {
     CONFIGS.get_or_init(|| Configs {
-        app_config: AppConfig::default(),
+        app_config: AppConfig {
+            #[cfg(feature = "notify")]
+            enable_notify: false,
+            ..AppConfig::default()
+        },
         keymap_config: KeymapConfig::default(),
         theme_config: ThemeConfig::default(),
         cache_folder: std::env::temp_dir().join(format!("spotify-player-{}", std::process::id())),
