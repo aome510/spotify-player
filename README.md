@@ -391,11 +391,13 @@ Run as a daemon with `-d` or `--daemon`: `spotify_player -d`.
 
 - Daemon mode is not supported on Windows.
 - Daemon mode requires streaming and an audio backend.
-- On macOS, daemon mode does not work with media control (enabled by default). To use daemon mode on macOS, disable media control:
+- On macOS (including Sonoma and newer), daemon mode does not work with the `notify` or media control features due to OS restrictions on forked processes. To use daemon mode on macOS, disable them:
 
   ```shell
   cargo install spotify_player --no-default-features --features daemon,rodio-backend
   ```
+
+  As an alternative to the `notify` feature, use [`player_event_hook_command`](docs/config.md#player-event-hook-command) to run a notification tool (e.g. [`terminal-notifier`](https://github.com/julienXX/terminal-notifier) or [`alerter`](https://github.com/vjeantet/alerter)) on player events.
 
 ### Fuzzy search
 
