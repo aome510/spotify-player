@@ -121,7 +121,6 @@ pub fn start_event_watcher(
     };
     let mut controls = MediaControls::new(config)?;
 
-    let app = state.clone();
     controls.attach(move |e| {
         tracing::info!("Got a media control event: {e:?}");
         let command = match e {
@@ -171,9 +170,7 @@ pub fn start_event_watcher(
             }
             _ => return,
         };
-        if let Err(err) = ClientRequest::player(&app, command)
-            .and_then(|request| client_pub.send(request).map_err(Into::into))
-        {
+        if let Err(err) = client_pub.send(ClientRequest::Player(command)) {
             tracing::error!("Failed to send media control request: {err:#}");
         }
     })?;

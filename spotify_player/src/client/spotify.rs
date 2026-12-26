@@ -9,6 +9,7 @@ use rspotify::{
 use serde_json::Value;
 use std::{fmt, sync::Arc};
 
+use super::middleware::SpotifyApiMiddleware;
 use crate::token;
 
 #[derive(Clone, Default)]
@@ -223,6 +224,7 @@ impl OAuthClient for PkceWebApiClient {
 pub struct WebApiClient {
     primary: PkceWebApiClient,
     fallback: Option<PkceWebApiClient>,
+    middleware: Option<SpotifyApiMiddleware>,
     ncspot_only_get_endpoints: Vec<String>,
 }
 
@@ -237,11 +239,30 @@ impl WebApiClient {
         Self {
             primary: PkceWebApiClient::new(primary),
             fallback: fallback.map(PkceWebApiClient::new),
+            middleware: None,
             ncspot_only_get_endpoints: crate::config::DEFAULT_NCSPOT_ONLY_GET_ENDPOINTS
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
         }
+    }
+
+    pub(super) fn with_ncspot_middleware(mut self, max_retries: usize) -> anyhow::Result<Self> {
+        let ncspot = self.fallback.as_mut().unwrap_or(&mut self.primary);
+        let middleware = SpotifyApiMiddleware::new(&ncspot.get_config().api_base_url, max_retries)?;
+        ncspot.0 = ncspot.0.clone().with_middleware(middleware.clone());
+        self.middleware = Some(middleware);
+        Ok(self)
+    }
+
+    async fn after_write(&self, url: &str, result: ClientResult<String>) -> ClientResult<String> {
+        // A custom client can write a playlist whose GETs go through ncspot.
+        if result.is_ok() && !url.starts_with("me/player") {
+            if let Some(middleware) = &self.middleware {
+                middleware.invalidate_gets().await;
+            }
+        }
+        result
     }
 
     pub fn with_ncspot_only_get_endpoints(
@@ -340,7 +361,7 @@ impl BaseClient for WebApiClient {
     }
 
     async fn api_post(&self, url: &str, payload: &Value) -> ClientResult<String> {
-        match self.primary.api_post(url, payload).await {
+        let result = match self.primary.api_post(url, payload).await {
             Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("POST", url, status);
@@ -349,11 +370,12 @@ impl BaseClient for WebApiClient {
                 _ => Err(error),
             },
             result => result,
-        }
+        };
+        self.after_write(url, result).await
     }
 
     async fn api_put(&self, url: &str, payload: &Value) -> ClientResult<String> {
-        match self.primary.api_put(url, payload).await {
+        let result = match self.primary.api_put(url, payload).await {
             Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("PUT", url, status);
@@ -362,11 +384,12 @@ impl BaseClient for WebApiClient {
                 _ => Err(error),
             },
             result => result,
-        }
+        };
+        self.after_write(url, result).await
     }
 
     async fn api_delete(&self, url: &str, payload: &Value) -> ClientResult<String> {
-        match self.primary.api_delete(url, payload).await {
+        let result = match self.primary.api_delete(url, payload).await {
             Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("DELETE", url, status);
@@ -375,7 +398,8 @@ impl BaseClient for WebApiClient {
                 _ => Err(error),
             },
             result => result,
-        }
+        };
+        self.after_write(url, result).await
     }
 }
 
@@ -694,6 +718,44 @@ pub(super) mod tests {
                 .unwrap(),
             "ncspot"
         );
+    }
+
+    #[tokio::test]
+    async fn primary_write_separates_in_flight_ncspot_reads() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/playlists/mix/items"))
+            .and(header("authorization", "Bearer fallback-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("page"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/playlists/mix/items"))
+            .and(header("authorization", "Bearer primary-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("removed"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = WebApiClient::new(
+            client_with_token(&server, false, "primary-token").await,
+            Some(client_with_token(&server, false, "fallback-token").await),
+        )
+        .with_ncspot_middleware(1)
+        .unwrap();
+        let url = "playlists/mix/items";
+        let query = Query::new();
+        // Suspend the original read before it can publish, even on a fast server.
+        let mut first = std::pin::pin!(client.api_get(url, &query));
+        assert!(futures::poll!(&mut first).is_pending());
+        client
+            .api_delete(url, &serde_json::json!({}))
+            .await
+            .unwrap();
+        let second = client.api_get(url, &query);
+        let (after, before) = tokio::try_join!(biased; second, first).unwrap();
+        assert_eq!(before, "page");
+        assert_eq!(after, "page");
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use crate::{
-    client::{ClientRequest, PlayerAction, PlayerRequest},
+    client::{ClientRequest, PlayerRequest},
     command::{
         self, construct_artist_actions, Action, ActionContext, ActionTarget, Command,
         CommandOrAction,
@@ -62,7 +62,7 @@ pub fn start_event_handler(state: &SharedState, client_pub: &flume::Sender<Clien
 fn send_relative(
     state: &SharedState,
     client_pub: &flume::Sender<ClientRequest>,
-    action: PlayerAction,
+    action: PlayerRequest,
 ) -> Result<()> {
     // Missing playback metadata is expected; a disconnected request channel is not.
     match ClientRequest::player(state, action) {
@@ -86,23 +86,30 @@ fn handle_mouse_event(
 
     match event.kind {
         crossterm::event::MouseEventKind::ScrollUp if enable_scroll => {
-            send_relative(state, client_pub, PlayerAction::ChangeVolume(step))?;
+            send_relative(state, client_pub, PlayerRequest::ChangeVolume(step))?;
         }
         crossterm::event::MouseEventKind::ScrollDown if enable_scroll => {
-            send_relative(state, client_pub, PlayerAction::ChangeVolume(-step))?;
+            send_relative(state, client_pub, PlayerRequest::ChangeVolume(-step))?;
         }
         // a left click event
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             let rect = state.ui.lock().playback_progress_bar_rect;
             if event.row == rect.y && event.column >= rect.x && event.column < rect.x + rect.width {
-                send_relative(
-                    state,
-                    client_pub,
-                    PlayerAction::SeekAt {
-                        column: event.column - rect.x,
-                        width: rect.width,
-                    },
-                )?;
+                let duration = state
+                    .player
+                    .read()
+                    .playback_metadata()
+                    .and_then(|p| p.duration);
+                if let Some(duration) = duration {
+                    let ms = duration
+                        .num_milliseconds()
+                        .checked_mul(i64::from(event.column - rect.x))
+                        .context("invalid track duration")?
+                        / i64::from(rect.width);
+                    client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
+                        chrono::Duration::milliseconds(ms),
+                    )))?;
+                }
             }
         }
         _ => {}
@@ -128,7 +135,7 @@ fn unavailable_mouse_controls_skip_requests_but_report_send_failures() {
     let mut playback = crate::client::tests::local_playback();
     playback.device.volume_percent = None;
     state.player.write().apply_playback(Some(playback));
-    send_relative(&state, &tx, PlayerAction::ChangeVolume(5)).unwrap();
+    send_relative(&state, &tx, PlayerRequest::ChangeVolume(5)).unwrap();
     assert!(rx.is_empty());
     drop(rx);
     assert!(handle_mouse_event(click, &tx, &state).is_err());
@@ -152,7 +159,7 @@ fn unavailable_relative_controls_consume_the_key_sequence_and_count() {
 }
 
 // Handle a terminal key pressed event
-fn handle_key_event(
+pub(crate) fn handle_key_event(
     event: crossterm::event::KeyEvent,
     client_pub: &flume::Sender<ClientRequest>,
     state: &SharedState,
@@ -616,31 +623,30 @@ fn handle_global_command(
             ui.is_running = false;
         }
         Command::NextTrack => {
-            client_pub.send(ClientRequest::player(state, PlayerRequest::NextTrack)?)?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::NextTrack))?;
         }
         Command::PreviousTrack => {
-            client_pub.send(ClientRequest::player(state, PlayerRequest::PreviousTrack)?)?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::PreviousTrack))?;
         }
         Command::ResumePause => {
-            client_pub.send(ClientRequest::player(state, PlayerRequest::ResumePause)?)?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::ResumePause))?;
         }
         Command::Repeat => {
-            client_pub.send(ClientRequest::player(state, PlayerRequest::Repeat)?)?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::Repeat))?;
         }
         Command::Shuffle => {
-            client_pub.send(ClientRequest::player(state, PlayerRequest::Shuffle)?)?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::Shuffle))?;
         }
         Command::VolumeChange { offset } => {
-            send_relative(state, client_pub, PlayerAction::ChangeVolume(offset))?;
+            send_relative(state, client_pub, PlayerRequest::ChangeVolume(offset))?;
         }
         Command::Mute => {
-            client_pub.send(ClientRequest::player(state, PlayerRequest::ToggleMute)?)?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::ToggleMute))?;
         }
         Command::SeekStart => {
-            client_pub.send(ClientRequest::player(
-                state,
-                PlayerRequest::SeekTrack(chrono::Duration::zero()),
-            )?)?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
+                chrono::Duration::zero(),
+            )))?;
         }
         Command::SeekForward { duration } | Command::SeekBackward { duration } => {
             let repeats: u16 = count.unwrap_or(1) as u16;
@@ -649,7 +655,7 @@ fn handle_global_command(
             if matches!(command, Command::SeekBackward { .. }) {
                 delta = -delta;
             }
-            send_relative(state, client_pub, PlayerAction::SeekBy(delta))?;
+            send_relative(state, client_pub, PlayerRequest::SeekBy(delta))?;
         }
         Command::OpenCommandHelp => {
             ui.new_page(PageState::CommandHelp { scroll_offset: 0 });
@@ -789,13 +795,10 @@ fn handle_global_command(
                         // Clear Tracks context when playing from clipboard link
                         state.player.write().currently_playing_tracks_id = None;
 
-                        client_pub.send(ClientRequest::player(
-                            state,
-                            PlayerRequest::StartPlayback(
-                                Playback::URIs(vec![id.into()], None),
-                                None,
-                            ),
-                        )?)?;
+                        client_pub.send(ClientRequest::Player(PlayerRequest::StartPlayback(
+                            Playback::URIs(vec![id.into()], None),
+                            None,
+                        )))?;
                     }
                     // for playlist/artist/album link, go to the corresponding context page
                     "playlist" => {

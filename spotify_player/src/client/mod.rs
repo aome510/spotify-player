@@ -37,7 +37,6 @@ mod spotify;
 
 pub use dispatcher::RequestDispatcher;
 pub use handlers::*;
-use middleware::SpotifyApiMiddleware;
 pub use request::*;
 use response::{ClientResponse, PlaylistChange};
 use serde::{Deserialize, Serialize};
@@ -109,18 +108,14 @@ pub fn new_api_client() -> Result<WebApiClient> {
 
     if id == auth::NCSPOT_CLIENT_ID {
         let config = build_config(&primary_cache_file);
-        let middleware = SpotifyApiMiddleware::new(
-            &config.api_base_url,
-            configs.app_config.api_rate_limit_retries,
-        )?;
         let client = rspotify::AuthCodePkceSpotify::with_config(
             rspotify::Credentials { id, secret: None },
             // ncspot's app registers only this URI, whatever `login_redirect_uri` says.
             build_oauth(auth::NCSPOT_REDIRECT_URI.to_string()),
             config,
-        )
-        .with_middleware(middleware);
+        );
         return Ok(WebApiClient::new(client, None)
+            .with_ncspot_middleware(configs.app_config.api_rate_limit_retries)?
             .with_ncspot_only_get_endpoints(ncspot_only_get_endpoints));
     }
 
@@ -136,10 +131,6 @@ pub fn new_api_client() -> Result<WebApiClient> {
 
     let fallback_cache_file = format!("{}_token.json", auth::NCSPOT_CLIENT_ID);
     let fallback_config = build_config(&fallback_cache_file);
-    let fallback_middleware = SpotifyApiMiddleware::new(
-        &fallback_config.api_base_url,
-        configs.app_config.api_rate_limit_retries,
-    )?;
     let fallback = rspotify::AuthCodePkceSpotify::with_config(
         rspotify::Credentials {
             id: auth::NCSPOT_CLIENT_ID.to_string(),
@@ -147,10 +138,10 @@ pub fn new_api_client() -> Result<WebApiClient> {
         },
         build_oauth(auth::NCSPOT_REDIRECT_URI.to_string()),
         fallback_config,
-    )
-    .with_middleware(fallback_middleware);
+    );
 
     Ok(WebApiClient::new(primary, Some(fallback))
+        .with_ncspot_middleware(configs.app_config.api_rate_limit_retries)?
         .with_ncspot_only_get_endpoints(ncspot_only_get_endpoints))
 }
 
@@ -213,7 +204,7 @@ impl AppClient {
                     tracing::warn!("Failed to resume playback after reconnect: {err:#}");
                 }
             }
-            return Ok(ClientResponse::PlayerUpdated(PlaybackUpdate::Clear));
+            return Ok(ClientResponse::PlaybackInvalidated(Ok(())));
         }
         Ok(ClientResponse::CurrentPlayback(None))
     }
@@ -329,10 +320,12 @@ impl AppClient {
         .filter(|_| streaming);
 
         #[cfg(feature = "streaming")]
+        let needs_snapshot = playback.is_none();
+        #[cfg(feature = "streaming")]
         let playback = if let (None, Some(action)) = (&playback, action) {
             match self.recover_playback(action, None).await? {
                 RecoveryOutcome::Transferred(result) => {
-                    return Ok(ClientResponse::PlaybackLost(result))
+                    return Ok(ClientResponse::PlaybackInvalidated(result))
                 }
                 RecoveryOutcome::Active => {
                     let current = self.current_playback2().await?;
@@ -345,8 +338,12 @@ impl AppClient {
         };
 
         let explicit_transfer = matches!(request, PlayerRequest::TransferPlayback(..));
-        match self.handle_player_request(request, playback.clone()).await {
-            Ok(update) => Ok(ClientResponse::PlayerUpdated(update)),
+        let starting = matches!(request, PlayerRequest::StartPlayback(..));
+        match self.handle_player_request(request, playback.as_ref()).await {
+            #[cfg(feature = "streaming")]
+            Ok(_) if needs_snapshot => Ok(ClientResponse::PlaybackInvalidated(Ok(()))),
+            Ok(Some(update)) => Ok(ClientResponse::PlayerUpdated(update)),
+            Ok(None) => Ok(ClientResponse::PlaybackInvalidated(Ok(()))),
             Err(error)
                 if !explicit_transfer && playback.is_some() && is_not_found_error(&error) =>
             {
@@ -354,14 +351,16 @@ impl AppClient {
                 if let Some(action) = action {
                     match self.recover_playback(action, playback.as_ref()).await {
                         Ok(RecoveryOutcome::Transferred(result)) => {
-                            return Ok(ClientResponse::PlaybackLost(result))
+                            return Ok(ClientResponse::PlaybackInvalidated(result))
                         }
-                        Err(err) => return Ok(ClientResponse::PlaybackLost(Err(err))),
+                        Err(err) => return Ok(ClientResponse::PlaybackNotFound(err)),
                         Ok(_) => {}
                     }
                 }
-                Ok(ClientResponse::PlaybackLost(Err(error)))
+                Ok(ClientResponse::PlaybackNotFound(error))
             }
+            // Playback may have started even if the subsequent shuffle request failed.
+            Err(err) if starting => Ok(ClientResponse::PlaybackInvalidated(Err(err))),
             Err(err) => Err(err),
         }
     }
@@ -407,51 +406,39 @@ impl AppClient {
         Ok(RecoveryOutcome::Transferred(result.map_err(Into::into)))
     }
 
-    /// Return only the local change confirmed by a successful Spotify command.
+    /// `None` means the new track or device must be read from Spotify.
     pub async fn handle_player_request(
         &self,
         request: PlayerRequest,
-        mut playback: Option<PlaybackMetadata>,
-    ) -> Result<PlaybackUpdate> {
-        // handle requests that don't require an active playback
-        match request {
-            PlayerRequest::TransferPlayback(device_id, force_play) => {
-                // `TransferPlayback` needs to be handled separately from other player requests
-                // because `TransferPlayback` doesn't require an active playback
-                self.transfer_playback(&device_id, Some(force_play)).await?;
-                tracing::info!("Transferred playback to device with id={}", device_id);
-                return Ok(PlaybackUpdate::Clear);
+        playback: Option<&PlaybackMetadata>,
+    ) -> Result<Option<PlaybackUpdate>> {
+        let active = || playback.context("no playback found");
+        let device_id = playback.and_then(|p| p.device_id.as_deref());
+        let update = match request {
+            PlayerRequest::TransferPlayback(device_id) => {
+                let playing = playback.is_some_and(|p| p.is_playing);
+                self.transfer_playback(&device_id, Some(playing)).await?;
+                return Ok(None);
             }
             PlayerRequest::StartPlayback(p, shuffle) => {
-                // Set the playback's shuffle state if specified in the request
-                if let (Some(shuffle), Some(playback)) = (shuffle, playback.as_mut()) {
-                    playback.shuffle_state = shuffle;
-                }
-                let device_id = playback.as_ref().and_then(|p| p.device_id.as_deref());
                 self.start_playback(p, device_id).await?;
-                // For some reasons, when starting a new playback, the integrated `spotify_player`
-                // client doesn't respect the initial shuffle state, so we need to manually update the state
-                if let Some(ref playback) = playback {
-                    self.shuffle(playback.shuffle_state, device_id).await?;
+                // The integrated player can ignore the initial shuffle state.
+                if let Some(playback) = playback {
+                    self.shuffle(shuffle.unwrap_or(playback.shuffle_state), device_id)
+                        .await?;
                 }
-                return Ok(PlaybackUpdate::Clear);
+                return Ok(None);
             }
-            _ => {}
-        }
-
-        let playback = playback.context("no playback found")?;
-        let device_id = playback.device_id.as_deref();
-
-        Ok(match request {
             PlayerRequest::NextTrack => {
-                self.next_track(device_id).await?;
-                PlaybackUpdate::Refresh
+                self.next_track(active()?.device_id.as_deref()).await?;
+                return Ok(None);
             }
             PlayerRequest::PreviousTrack => {
-                self.previous_track(device_id).await?;
-                PlaybackUpdate::Refresh
+                self.previous_track(active()?.device_id.as_deref()).await?;
+                return Ok(None);
             }
             PlayerRequest::Resume | PlayerRequest::Pause | PlayerRequest::ResumePause => {
+                let playback = active()?;
                 let playing = match request {
                     PlayerRequest::Resume => true,
                     PlayerRequest::Pause => false,
@@ -464,12 +451,24 @@ impl AppClient {
                 }
                 PlaybackUpdate::Playing(playing)
             }
-            PlayerRequest::SeekTrack(position_ms) => {
-                self.seek_track(position_ms, device_id).await?;
-                PlaybackUpdate::Seek(position_ms)
+            PlayerRequest::SeekTrack(value) | PlayerRequest::SeekBy(value) => {
+                let playback = active()?;
+                let position = if matches!(request, PlayerRequest::SeekBy(_)) {
+                    let target = playback
+                        .progress
+                        .context("playback has no progress")?
+                        .checked_add(&value)
+                        .context("invalid seek position")?
+                        .max(chrono::Duration::zero());
+                    playback.duration.map_or(target, |end| target.min(end))
+                } else {
+                    value
+                };
+                self.seek_track(position, device_id).await?;
+                PlaybackUpdate::Seek(position)
             }
             PlayerRequest::Repeat => {
-                let next_repeat_state = match playback.repeat_state {
+                let next_repeat_state = match active()?.repeat_state {
                     rspotify::model::RepeatState::Off => rspotify::model::RepeatState::Track,
                     rspotify::model::RepeatState::Track => rspotify::model::RepeatState::Context,
                     rspotify::model::RepeatState::Context => rspotify::model::RepeatState::Off,
@@ -480,35 +479,42 @@ impl AppClient {
                 PlaybackUpdate::Repeat(next_repeat_state)
             }
             PlayerRequest::Shuffle => {
-                self.shuffle(!playback.shuffle_state, device_id).await?;
-
-                PlaybackUpdate::Shuffle(!playback.shuffle_state)
+                let shuffle = !active()?.shuffle_state;
+                self.shuffle(shuffle, device_id).await?;
+                PlaybackUpdate::Shuffle(shuffle)
             }
             PlayerRequest::Volume(volume) => {
+                active()?.volume.context("playback has no volume")?;
                 self.volume(volume, device_id).await?;
-
                 PlaybackUpdate::Volume(u32::from(volume))
             }
-            PlayerRequest::ToggleMute => match playback.mute_state {
+            PlayerRequest::ChangeVolume(offset) => {
+                let current = active()?.volume.context("playback has no volume")?;
+                let volume = current.saturating_add_signed(offset).min(100) as u8;
+                self.volume(volume, device_id).await?;
+                PlaybackUpdate::Volume(u32::from(volume))
+            }
+            PlayerRequest::ToggleMute => match active()?.mute_state {
                 None => {
+                    let volume = active()?.volume.context("playback has no volume")?;
                     self.volume(0, device_id).await?;
-                    PlaybackUpdate::Mute(playback.volume.unwrap_or_default())
+                    PlaybackUpdate::Mute(volume)
                 }
                 Some(volume) => {
                     self.volume(volume as u8, device_id).await?;
                     PlaybackUpdate::Volume(volume)
                 }
             },
-            PlayerRequest::StartPlayback(..) => {
-                anyhow::bail!("`StartPlayback` should be handled earlier")
-            }
-            PlayerRequest::TransferPlayback(..) => {
-                anyhow::bail!("`TransferPlayback` should be handled earlier")
-            }
-        })
+        };
+        Ok(Some(update))
     }
 
-    async fn handle_request(&self, request: ClientRequest) -> Result<ClientResponse> {
+    async fn handle_request(
+        &self,
+        request: ClientRequest,
+        playback: Option<PlaybackMetadata>,
+        #[cfg(feature = "streaming")] streaming: bool,
+    ) -> Result<ClientResponse> {
         use ClientResponse as Response;
         Ok(match request {
             ClientRequest::GetBrowseCategories => {
@@ -525,8 +531,14 @@ impl AppClient {
                 Response::CurrentUser(Box::new(self.current_user().await?))
             }
             ClientRequest::InitializePlayback(init) => self.initialize_playback(init).await?,
-            ClientRequest::Player(_) => {
-                anyhow::bail!("player commands must be resolved by the dispatcher")
+            ClientRequest::Player(command) => {
+                self.execute_player_command(
+                    command,
+                    playback,
+                    #[cfg(feature = "streaming")]
+                    streaming,
+                )
+                .await?
             }
             ClientRequest::Connect { device_id, reply } => {
                 let result = self
@@ -538,7 +550,7 @@ impl AppClient {
                     tracing::warn!("Socket closed before device transfer completed");
                 }
                 if success {
-                    Response::PlayerUpdated(PlaybackUpdate::Clear)
+                    Response::PlaybackInvalidated(Ok(()))
                 } else {
                     Response::Done
                 }
@@ -546,13 +558,20 @@ impl AppClient {
             ClientRequest::GetCurrentPlayback => {
                 Response::CurrentPlayback(self.current_playback2().await?.map(Box::new))
             }
-            ClientRequest::GetDevices => Response::Devices(
-                self.available_devices()
+            ClientRequest::GetDevices => {
+                #[allow(unused_mut)]
+                let mut devices = self
+                    .available_devices()
                     .await?
                     .into_iter()
                     .filter_map(Device::try_from_device)
-                    .collect(),
-            ),
+                    .collect();
+                #[cfg(feature = "streaming")]
+                if streaming {
+                    self.ensure_integrated_device(&mut devices).await;
+                }
+                Response::Devices(devices)
+            }
             ClientRequest::GetUserPlaylists => {
                 Response::UserPlaylists(self.current_user_playlists().await?)
             }
@@ -2046,7 +2065,7 @@ pub(crate) mod tests {
             .into()
     }
 
-    pub(super) async fn expect_request(
+    pub(crate) async fn expect_request(
         server: &MockServer,
         verb: &'static str,
         endpoint: &str,

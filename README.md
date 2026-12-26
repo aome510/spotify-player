@@ -247,7 +247,7 @@ The ncspot client ID remains available as a fallback because it is registered in
 
 When a custom `client_id` is configured, `spotify-player` sends most Web API requests through that client first. If Spotify returns a `4xx` response, `spotify-player` retries the request once through ncspot, except for `404 Not Found` responses from `/me/player` and its subpaths. These can indicate an inactive device, so `spotify-player` handles them directly. Successful requests and failures outside the `4xx` range do not trigger fallback.
 
-The custom client uses no request middleware. The ncspot client stores `Retry-After` durations and retries rate-limited GET requests up to two times by default; mutation requests are never delayed or retried by the middleware. Configure the ncspot retry count with `api_rate_limit_retries`; see the [configuration documentation](https://github.com/aome510/spotify-player/blob/master/docs/config.md) for details.
+The custom client uses no request middleware. The ncspot client shares identical GETs only while they are in flight, except for playback status, which the dispatcher coordinates. It stores `Retry-After` durations and retries rate-limited GET requests up to two times by default; mutation requests are never delayed or retried by the middleware. Configure the ncspot retry count with `api_rate_limit_retries`; see the [configuration documentation](https://github.com/aome510/spotify-player/blob/master/docs/config.md) for details.
 
 ### Using a custom client ID
 
@@ -440,7 +440,8 @@ Press `?` or `C-h` to open the shortcut help page (default for `OpenCommandHelp`
 **Tips**:
 
 - Use the `Search` command to search in the shortcut help page and other pages.
-- The running app executes playback commands in order, including commands from the CLI and media keys. Relative volume changes and seeks use the result of the preceding command. The app syncs with Spotify one second after the last command finishes.
+- The running app executes playback commands in order, including commands from the CLI and media keys. Relative volume changes and seeks use the result of the preceding command. After starting or skipping a track or switching devices, the app waits one second and reads Spotify's new playback state before continuing. Otherwise it syncs once, one second after the last command finishes.
+- If a playback start or its follow-up shuffle fails, the app keeps showing the last known playback until the refresh, unless Spotify reports the active device is missing.
 - `RefreshPlayback` requests playback status immediately when idle. If a command or refresh is already in progress or a refresh is scheduled, `r` shares that sync instead of starting another request.
 - `RestartIntegratedClient` is useful for switching audio devices without restarting the app.
 

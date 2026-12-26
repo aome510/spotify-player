@@ -21,7 +21,7 @@ This file guides coding agents when working in this repository.
 | `client/mod.rs`               | `AppClient`: Spotify API calls, session management                          |
 | `client/request.rs`           | `ClientRequest` / `PlayerRequest` enums (async message types)               |
 | `client/response.rs`          | `ClientResponse`: typed results returned by client tasks                    |
-| `client/dispatcher.rs`        | `RequestDispatcher`: schedules requests and applies results to shared state  |
+| `client/dispatcher.rs`        | `RequestDispatcher`: schedules requests and applies results to shared state |
 | `client/handlers.rs`          | Session and player-event watchers                                           |
 | `config/mod.rs`               | `Configs` loaded once into a `OnceLock`; read via `config::get_config()`    |
 | `config/keymap.rs`            | Default keybindings and key sequence lookup                                 |
@@ -38,17 +38,41 @@ This file guides coding agents when working in this repository.
 | `auth.rs`                     | OAuth scopes and librespot credential/session building                      |
 | `media_control.rs`            | OS media key integration via `souvlaki` (feature-gated)                     |
 
-### Concurrency model
+### Request flow
 
-Multiple OS threads communicate via `flume` channels and `Arc<State>`:
+```mermaid
+flowchart LR
+    Input["TUI events / media keys / player watcher"] -->|flume| D
+    CLI["Running-app CLI controls"] -->|flume| D
+    Restart["Manual restart / invalid session"] --> Watcher["Session watcher"] --> D
+    Streaming["librespot events"] -->|Notify| D
+    D["RequestDispatcher (Tokio)"] -->|Player FIFO| API["AppClient"]
+    D -->|Concurrent reads and library edits| API
+    API -->|ClientResponse via JoinSet| D
+    D -->|Publish current results| State["Arc&lt;State&gt;"]
+    State --> UI["ratatui render thread"]
+```
 
-- **Event thread** — blocking `crossterm::event::read()` loop
-- **UI thread** — poll-based ratatui render loop
-- **Tokio runtime** — async tasks: client handler, socket listener, streaming
-- **Player-event watcher** — polls librespot playback state, sends `ClientRequest`s
-- **Media-control thread** — OS media key events (feature-gated)
+Event/UI threads never await API calls. `AppClient::handle_request` takes no shared state.
+The dispatcher checks task IDs before publishing playback or per-URI context reads.
 
-Event/UI threads never call async functions directly. They send `ClientRequest` values over a `flume` channel. The dispatcher runs player commands in FIFO order, resolving relative controls against `PlayerState` at execution time. Other requests run concurrently. Only the dispatcher publishes playback changes; a command supersedes any older playback read and the queue drains before the one-second sync delay begins. `AppClient::handle_request` takes no shared application state. Manual restarts notify the session watcher so they share the automatic reconnect path.
+### Playback FIFO
+
+```mermaid
+flowchart TD
+    Next["Resolve next command from PlayerState"] --> Write["Execute command and recovery"]
+    Write -->|Known effect| Apply["Update local state"]
+    Apply -->|More commands| Next
+    Apply -->|Queue empty| Background["Background GET after 1 s"]
+    Background -->|New command supersedes GET| Next
+    Write -->|Track or device may have changed| Required["Required GET after 1 s"]
+    Write -->|Start or follow-up shuffle failed| Keep["Keep last known playback"] --> Required
+    Write -->|Active device not found| Clear["Clear missing playback"] --> Required
+    Required --> Snapshot["Publish snapshot before resuming FIFO"]
+    Snapshot -->|More commands| Next
+```
+
+Manual and periodic refreshes share pending work. Streaming events during a read retain one follow-up.
 
 ### Feature flags
 
@@ -119,7 +143,7 @@ tracing::debug!("{value:?}");
 - **New feature flag** — add it to the feature-flags table in `README.md`.
 - **New CLI subcommand** — document it under the CLI section of `README.md`.
 
-Keep `.github/copilot-instructions.md` and this `AGENTS.md` in sync when project structure, architecture, or conventions change significantly.
+Keep this `AGENTS.md` in sync when project structure, architecture, or conventions change significantly.
 
 ### Adding a new `Command`
 

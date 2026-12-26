@@ -11,8 +11,6 @@ pub enum PlaybackUpdate {
     Mute(u32),
     Repeat(rspotify::model::RepeatState),
     Shuffle(bool),
-    Clear,
-    Refresh,
 }
 
 /// Player state
@@ -41,6 +39,7 @@ impl PlayerState {
         let mut metadata = PlaybackMetadata::from_playback(self.playback.as_ref()?);
         metadata.mute_state = self.mute_state;
         metadata.volume = self.mute_state.or(metadata.volume);
+        metadata.progress = self.playback_progress();
         Some(metadata)
     }
 
@@ -69,10 +68,6 @@ impl PlayerState {
             }
             PlaybackUpdate::Repeat(repeat) => playback.repeat_state = repeat,
             PlaybackUpdate::Shuffle(shuffle) => playback.shuffle_state = shuffle,
-            PlaybackUpdate::Clear => {
-                self.apply_playback(None);
-            }
-            PlaybackUpdate::Refresh => {}
         }
     }
 

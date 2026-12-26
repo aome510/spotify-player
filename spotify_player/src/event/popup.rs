@@ -314,7 +314,9 @@ pub fn handle_key_sequence_for_popup(
                         .context("device is no longer available")?
                         .id
                         .clone();
-                    client_pub.send(ClientRequest::Player(PlayerAction::TransferTo(device_id)))?;
+                    client_pub.send(ClientRequest::Player(PlayerRequest::TransferPlayback(
+                        device_id,
+                    )))?;
                     ui.popup = None;
                     Ok(())
                 },

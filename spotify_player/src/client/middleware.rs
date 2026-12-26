@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use http::Extensions;
 use reqwest::{
@@ -11,10 +15,8 @@ use tokio::{
     time::Instant,
 };
 
-const GET_DEDUPLICATION_WINDOW: Duration = Duration::from_secs(1);
-
 #[derive(Clone, Debug)]
-struct CachedResponse {
+struct SharedResponse {
     status: StatusCode,
     version: Version,
     headers: HeaderMap,
@@ -22,7 +24,7 @@ struct CachedResponse {
     url: Url,
 }
 
-impl CachedResponse {
+impl SharedResponse {
     async fn from_response(response: Response) -> Result<Self, reqwest::Error> {
         let status = response.status();
         let version = response.version();
@@ -45,7 +47,7 @@ impl CachedResponse {
             .version(self.version)
             .url(self.url.clone())
             .body(self.body.to_vec())
-            .expect("cached Spotify API response is valid");
+            .expect("shared Spotify API response is valid");
         *response.headers_mut() = self.headers.clone();
         response.into()
     }
@@ -53,20 +55,16 @@ impl CachedResponse {
 
 #[derive(Clone, Debug)]
 enum SharedGetResult {
-    Response(CachedResponse),
+    Response(SharedResponse),
     Error(String),
 }
 
-#[derive(Debug)]
-struct RecentGet {
-    completed_at: Arc<parking_lot::Mutex<Option<Instant>>>,
-    result: watch::Receiver<Option<Arc<SharedGetResult>>>,
-}
+type GetResult = Option<Arc<SharedGetResult>>;
 
 #[derive(Debug, Default)]
 struct RequestState {
     retry_after_until: Option<Instant>,
-    recent_gets: HashMap<String, RecentGet>,
+    in_flight: HashMap<String, Weak<watch::Sender<GetResult>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,21 +73,9 @@ struct SpotifyApiRequestManager {
     max_retries: usize,
 }
 
-struct GetLeader {
-    completed_at: Arc<parking_lot::Mutex<Option<Instant>>>,
-    result: watch::Sender<Option<Arc<SharedGetResult>>>,
-}
-
-impl GetLeader {
-    fn publish(&self, result: SharedGetResult) {
-        *self.completed_at.lock() = Some(Instant::now());
-        self.result.send_replace(Some(Arc::new(result)));
-    }
-}
-
 enum GetRegistration {
-    Leader(GetLeader),
-    Shared(watch::Receiver<Option<Arc<SharedGetResult>>>),
+    Leader(Arc<watch::Sender<GetResult>>),
+    Shared(watch::Receiver<GetResult>),
 }
 
 impl SpotifyApiRequestManager {
@@ -101,35 +87,22 @@ impl SpotifyApiRequestManager {
     }
 
     async fn register_get(&self, request_key: String) -> GetRegistration {
-        let now = Instant::now();
         let mut state = self.state.lock().await;
+        // Only the leader owns the sender. Neither completion nor cancellation
+        // leaves a response in the registry.
         state
-            .recent_gets
-            .retain(|_, request| match *request.completed_at.lock() {
-                Some(completed_at) => {
-                    now.saturating_duration_since(completed_at) < GET_DEDUPLICATION_WINDOW
-                }
-                // Remove dropped requests (closed watch channel)
-                None => request.result.has_changed().is_ok(),
-            });
-
-        if let Some(request) = state.recent_gets.get(&request_key) {
-            return GetRegistration::Shared(request.result.clone());
+            .in_flight
+            .retain(|_, sender| sender.strong_count() > 0);
+        if let Some(sender) = state.in_flight.get(&request_key).and_then(Weak::upgrade) {
+            let result = sender.subscribe();
+            if result.borrow().is_none() {
+                return GetRegistration::Shared(result);
+            }
         }
 
-        let (result_sender, result_receiver) = watch::channel(None);
-        let completed_at = Arc::new(parking_lot::Mutex::new(None));
-        state.recent_gets.insert(
-            request_key,
-            RecentGet {
-                completed_at: Arc::clone(&completed_at),
-                result: result_receiver,
-            },
-        );
-        GetRegistration::Leader(GetLeader {
-            completed_at,
-            result: result_sender,
-        })
+        let sender = Arc::new(watch::Sender::new(None));
+        state.in_flight.insert(request_key, Arc::downgrade(&sender));
+        GetRegistration::Leader(sender)
     }
 
     async fn wait_for_retry_after(&self) {
@@ -172,7 +145,7 @@ impl SpotifyApiRequestManager {
     }
 
     async fn shared_result(
-        mut result: watch::Receiver<Option<Arc<SharedGetResult>>>,
+        mut result: watch::Receiver<GetResult>,
     ) -> reqwest_middleware::Result<Response> {
         loop {
             if let Some(result) = result.borrow().clone() {
@@ -216,8 +189,12 @@ impl SpotifyApiMiddleware {
         })
     }
 
-    /// Returns a normalized key for the given URL that guarantees consistent ordering of query parameters,
-    /// used for caching and deduplication of requests.
+    pub(super) async fn invalidate_gets(&self) {
+        // Existing waiters keep their channel; later reads must not join pre-write work.
+        self.requests.state.lock().await.in_flight.clear();
+    }
+
+    /// Equivalent query strings should share an in-flight GET regardless of parameter order.
     fn get_request_key(url: &Url) -> String {
         let mut normalized_url = url.clone();
         let mut query_pairs = url.query_pairs().into_owned().collect::<Vec<_>>();
@@ -284,7 +261,7 @@ impl SpotifyApiMiddleware {
             GetRegistration::Shared(result) => {
                 tracing::info!(
                     %url,
-                    "Sharing recent Spotify Web API GET response"
+                    "Sharing in-flight Spotify Web API GET"
                 );
                 SpotifyApiRequestManager::shared_result(result).await
             }
@@ -293,20 +270,23 @@ impl SpotifyApiMiddleware {
                     %url,
                     "Making a Spotify Web API GET request"
                 );
-                let response = self.run_get_with_retries(request, extensions, next).await;
-                match response {
-                    Ok(response) => match CachedResponse::from_response(response).await {
-                        Ok(response) => {
-                            leader.publish(SharedGetResult::Response(response.clone()));
-                            Ok(response.to_response())
-                        }
-                        Err(error) => {
-                            leader.publish(SharedGetResult::Error(error.to_string()));
-                            Err(error.into())
-                        }
-                    },
+                let result = async {
+                    let response = self.run_get_with_retries(request, extensions, next).await?;
+                    SharedResponse::from_response(response)
+                        .await
+                        .map_err(Error::from)
+                }
+                .await;
+                match result {
+                    Ok(response) => {
+                        let output = response.to_response();
+                        leader.send_replace(Some(Arc::new(SharedGetResult::Response(response))));
+                        Ok(output)
+                    }
                     Err(error) => {
-                        leader.publish(SharedGetResult::Error(error.to_string()));
+                        leader.send_replace(Some(Arc::new(SharedGetResult::Error(
+                            error.to_string(),
+                        ))));
                         Err(error)
                     }
                 }
@@ -370,8 +350,7 @@ impl Middleware for SpotifyApiMiddleware {
         let url = request.url().to_owned();
 
         if method == Method::GET {
-            // The dispatcher coalesces playback reads. Sharing a pre-command GET here
-            // would let its obsolete response masquerade as the post-command sync.
+            // A playback sync must not join a read superseded by a command.
             if url.path().ends_with("/me/player") {
                 return self.run_get_with_retries(request, extensions, next).await;
             }
@@ -487,31 +466,33 @@ mod tests {
         assert_eq!(requests.retry_after_remaining().await, None);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn coalesces_identical_gets_for_one_second() {
+    #[tokio::test]
+    async fn completed_and_cancelled_gets_release_the_key() {
         let requests = SpotifyApiRequestManager::new(2);
         let key = "https://api.spotify.com/v1/me".to_string();
 
-        let GetRegistration::Leader(leader) = requests.register_get(key.clone()).await else {
-            panic!("first GET should lead the shared request");
-        };
-        assert!(matches!(
-            requests.register_get(key.clone()).await,
-            GetRegistration::Shared(_)
-        ));
-
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(matches!(
-            requests.register_get(key.clone()).await,
-            GetRegistration::Shared(_)
-        ));
-
-        leader.publish(SharedGetResult::Error("done".to_string()));
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(matches!(
-            requests.register_get(key).await,
-            GetRegistration::Leader(_)
-        ));
+        for cancelled in [false, true] {
+            let GetRegistration::Leader(leader) = requests.register_get(key.clone()).await else {
+                panic!("first GET should lead the shared request");
+            };
+            let GetRegistration::Shared(waiter) = requests.register_get(key.clone()).await else {
+                panic!("overlapping GET should share the request");
+            };
+            if !cancelled {
+                leader.send_replace(Some(Arc::new(SharedGetResult::Error("failed".into()))));
+            }
+            drop(leader);
+            assert!(matches!(
+                requests.register_get(key.clone()).await,
+                GetRegistration::Leader(_)
+            ));
+            let err = SpotifyApiRequestManager::shared_result(waiter)
+                .await
+                .unwrap_err();
+            assert!(err
+                .to_string()
+                .contains(if cancelled { "cancelled" } else { "failed" }));
+        }
     }
 
     #[tokio::test]
@@ -541,53 +522,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shares_identical_get_response() {
+    async fn equivalent_gets_share_only_while_in_flight() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/me"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("shared"))
-            .expect(1)
-            .mount(&server)
-            .await;
+        for body in ["before", "after"] {
+            Mock::given(method("GET"))
+                .and(path("/v1/me/tracks"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
 
         let client = ClientBuilder::new(reqwest::Client::new())
             .with(SpotifyApiMiddleware::new(&format!("{}/v1", server.uri()), 2).unwrap())
             .build();
-        let url = format!("{}/v1/me", server.uri());
+        let url = format!("{}/v1/me/tracks", server.uri());
+        let (first, second) = tokio::try_join!(
+            client.get(format!("{url}?limit=50&offset=0")).send(),
+            client.get(format!("{url}?offset=0&limit=50")).send(),
+        )
+        .unwrap();
 
-        let first = client.get(&url).send().await.unwrap();
-        let second = client.get(&url).send().await.unwrap();
-
-        assert_eq!(first.text().await.unwrap(), "shared");
-        assert_eq!(second.text().await.unwrap(), "shared");
-    }
-
-    #[tokio::test]
-    async fn shares_get_response_with_reordered_query_parameters() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/search"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("shared"))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = ClientBuilder::new(reqwest::Client::new())
-            .with(SpotifyApiMiddleware::new(&format!("{}/v1", server.uri()), 2).unwrap())
-            .build();
-        let first = client
-            .get(format!("{}/v1/search?type=track&q=test", server.uri()))
+        let next = client
+            .get(format!("{url}?limit=50&offset=0"))
             .send()
             .await
             .unwrap();
-        let second = client
-            .get(format!("{}/v1/search?q=test&type=track", server.uri()))
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(first.text().await.unwrap(), "shared");
-        assert_eq!(second.text().await.unwrap(), "shared");
+        assert_eq!(first.text().await.unwrap(), "before");
+        assert_eq!(second.text().await.unwrap(), "before");
+        assert_eq!(next.text().await.unwrap(), "after");
     }
 
     #[tokio::test]

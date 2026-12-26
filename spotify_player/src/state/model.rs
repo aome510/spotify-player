@@ -122,6 +122,8 @@ pub struct PlaybackMetadata {
     pub repeat_state: rspotify::model::RepeatState,
     pub shuffle_state: bool,
     pub mute_state: Option<u32>,
+    pub progress: Option<chrono::Duration>,
+    pub duration: Option<chrono::Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -740,6 +742,12 @@ impl PlaybackMetadata {
             repeat_state: p.repeat_state,
             shuffle_state: p.shuffle_state,
             mute_state: None,
+            progress: p.progress,
+            duration: match p.item.as_ref() {
+                Some(rspotify::model::PlayableItem::Track(track)) => Some(track.duration),
+                Some(rspotify::model::PlayableItem::Episode(episode)) => Some(episode.duration),
+                _ => None,
+            },
         }
     }
 }

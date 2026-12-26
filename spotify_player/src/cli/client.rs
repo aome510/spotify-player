@@ -13,11 +13,11 @@ use tracing::Instrument;
 
 use crate::{
     cli::Request,
-    client::{AppClient, ClientRequest, PlayerAction, PlayerRequest},
+    client::{AppClient, ClientRequest, PlayerRequest},
     config::{self, get_cache_folder_path},
     state::{
-        AlbumId, ArtistId, Context, ContextId, Id, PlayableId, Playback, PlayerState, PlaylistId,
-        SharedState, TrackId,
+        AlbumId, ArtistId, Context, ContextId, Id, PlayableId, Playback, PlaybackMetadata,
+        PlaylistId, SharedState, TrackId,
     },
 };
 use rspotify::{
@@ -373,7 +373,6 @@ async fn handle_playback_request(
                 Playback::URIs(tracks.into_iter().map(|t| t.id.into()).collect(), None),
                 None,
             )
-            .into()
         }
         Command::StartLikedTracks { limit, random } => {
             // get a list of liked tracks' ids
@@ -402,7 +401,7 @@ async fn handle_playback_request(
 
             ids.truncate(limit);
 
-            PlayerRequest::StartPlayback(Playback::URIs(ids, None), None).into()
+            PlayerRequest::StartPlayback(Playback::URIs(ids, None), None)
         }
         Command::StartContext {
             context_type,
@@ -417,7 +416,7 @@ async fn handle_playback_request(
                 ItemId::Track(_) => unreachable!(),
             };
 
-            PlayerRequest::StartPlayback(Playback::Context(context_id, None), Some(shuffle)).into()
+            PlayerRequest::StartPlayback(Playback::Context(context_id, None), Some(shuffle))
         }
         Command::StartTrack(id_or_name) => {
             let ItemId::Track(id) = get_spotify_id(client, ItemType::Track, id_or_name).await?
@@ -426,24 +425,24 @@ async fn handle_playback_request(
             };
 
             let track = client.track(id).await?;
-            PlayerRequest::StartPlayback(Playback::URIs(vec![track.id.into()], None), None).into()
+            PlayerRequest::StartPlayback(Playback::URIs(vec![track.id.into()], None), None)
         }
-        Command::PlayPause => PlayerRequest::ResumePause.into(),
-        Command::Play => PlayerRequest::Resume.into(),
-        Command::Pause => PlayerRequest::Pause.into(),
-        Command::Next => PlayerRequest::NextTrack.into(),
-        Command::Previous => PlayerRequest::PreviousTrack.into(),
-        Command::Shuffle => PlayerRequest::Shuffle.into(),
-        Command::Repeat => PlayerRequest::Repeat.into(),
+        Command::PlayPause => PlayerRequest::ResumePause,
+        Command::Play => PlayerRequest::Resume,
+        Command::Pause => PlayerRequest::Pause,
+        Command::Next => PlayerRequest::NextTrack,
+        Command::Previous => PlayerRequest::PreviousTrack,
+        Command::Shuffle => PlayerRequest::Shuffle,
+        Command::Repeat => PlayerRequest::Repeat,
         Command::Volume {
             percent,
             is_offset: true,
-        } => PlayerAction::ChangeVolume(i32::from(percent)),
+        } => PlayerRequest::ChangeVolume(i32::from(percent)),
         Command::Volume {
             percent,
             is_offset: false,
-        } => PlayerAction::SetVolume(percent.try_into()?),
-        Command::Seek(offset) => PlayerAction::SeekBy(
+        } => PlayerRequest::Volume(percent.try_into()?),
+        Command::Seek(offset) => PlayerRequest::SeekBy(
             chrono::Duration::try_milliseconds(offset).context("invalid seek offset")?,
         ),
     };
@@ -451,10 +450,11 @@ async fn handle_playback_request(
     if let Some((state, tx)) = app {
         tx.send(ClientRequest::player(state, action)?)?;
     } else {
-        let mut player = PlayerState::default();
-        player.apply_playback(client.current_playback2().await?);
-        let (command, playback) = action.resolve(&player)?;
-        client.handle_player_request(command, playback).await?;
+        let playback = client.current_playback2().await?;
+        let metadata = playback.as_ref().map(PlaybackMetadata::from_playback);
+        client
+            .handle_player_request(action, metadata.as_ref())
+            .await?;
     }
     Ok(())
 }
@@ -892,22 +892,60 @@ mod tests {
     use wiremock::MockServer;
 
     #[tokio::test]
-    async fn socket_seek_queues_the_offset_without_an_extra_read() {
+    async fn tui_and_socket_controls_share_one_fifo_without_extra_reads() {
+        use crate::client::tests::expect_request;
+        use wiremock::{
+            matchers::{method, path, query_param},
+            Mock, ResponseTemplate,
+        };
         let server = MockServer::start().await;
         let (client, state) = mock_app(&server).await;
         let mut playback = local_playback();
-        playback.progress = Some(chrono::Duration::seconds(5));
+        playback.progress = Some(chrono::Duration::seconds(2));
         state.player.write().apply_playback(Some(playback));
-
+        expect_request(
+            &server,
+            "PUT",
+            "/v1/me/player/pause",
+            ResponseTemplate::new(204).set_delay(std::time::Duration::from_millis(50)),
+        )
+        .await;
+        expect_request(
+            &server,
+            "PUT",
+            "/v1/me/player/play",
+            ResponseTemplate::new(204),
+        )
+        .await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player/seek"))
+            .and(query_param("position_ms", "0"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
         let (tx, rx) = flume::unbounded();
+        crate::event::handle_key_event(crossterm::event::KeyCode::Char(' ').into(), &tx, &state)
+            .unwrap();
+        handle_playback_request(&client, Some((&state, &tx)), Command::PlayPause)
+            .await
+            .unwrap();
         handle_playback_request(&client, Some((&state, &tx)), Command::Seek(-5000))
             .await
             .unwrap();
-        assert!(
-            matches!(rx.try_recv().unwrap(), ClientRequest::Player(PlayerAction::SeekBy(delta))
-            if delta == chrono::Duration::seconds(-5))
+        drop(tx);
+        crate::client::RequestDispatcher::new(&client, &state)
+            .run(rx)
+            .await;
+        let calls = server.received_requests().await.unwrap();
+        assert_eq!(
+            calls.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+            [
+                "/v1/me/player/pause",
+                "/v1/me/player/play",
+                "/v1/me/player/seek"
+            ]
         );
-        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -981,7 +1019,7 @@ mod tests {
         set_volume().await.unwrap();
         assert!(matches!(
             rx.try_recv().unwrap(),
-            ClientRequest::Player(PlayerAction::SetVolume(25))
+            ClientRequest::Player(PlayerRequest::Volume(25))
         ));
     }
 }
