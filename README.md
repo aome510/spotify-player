@@ -247,7 +247,7 @@ The ncspot client ID remains available as a fallback because it is registered in
 
 When a custom `client_id` is configured, `spotify-player` sends most Web API requests through that client first. If Spotify returns a `4xx` response, `spotify-player` retries the request once through ncspot, except for `404 Not Found` responses from `/me/player` and its subpaths. These can indicate an inactive device, so `spotify-player` handles them directly. Successful requests and failures outside the `4xx` range do not trigger fallback.
 
-The custom client uses no request middleware. The ncspot client shares identical GETs only while they are in flight, except for playback status, which the dispatcher coordinates. It stores `Retry-After` durations and retries rate-limited GET requests up to two times by default; mutation requests are never delayed or retried by the middleware. Configure the ncspot retry count with `api_rate_limit_retries`; see the [configuration documentation](https://github.com/aome510/spotify-player/blob/master/docs/config.md) for details.
+The dispatcher coalesces duplicate context loads and playback refreshes. The custom client uses no request middleware. The ncspot client stores `Retry-After` durations and retries rate-limited GET requests up to two times by default; mutation requests are never delayed or retried by the middleware. Configure the ncspot retry count with `api_rate_limit_retries`; see the [configuration documentation](https://github.com/aome510/spotify-player/blob/master/docs/config.md) for details.
 
 ### Using a custom client ID
 

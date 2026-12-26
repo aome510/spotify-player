@@ -23,8 +23,8 @@ This file guides coding agents when working in this repository.
 | `client/mod.rs`               | `AppClient`: API calls, playback initialization, command execution, recovery |
 | `client/response.rs`          | `ClientResponse`: typed snapshots, local updates, and invalidations          |
 | `client/handlers.rs`          | Session restart/reconnect, page changes, queue and playback refresh triggers |
-| `client/spotify.rs`           | Session replacement, primary/fallback API routing, post-write invalidation   |
-| `client/middleware.rs`        | ncspot in-flight GET sharing, `Retry-After` cooldown and GET retries         |
+| `client/spotify.rs`           | Session replacement and primary/fallback API routing                        |
+| `client/middleware.rs`        | ncspot `Retry-After` cooldown and bounded GET retries                        |
 | `config/mod.rs`               | `Configs` loaded once into a `OnceLock`; read via `config::get_config()`    |
 | `config/keymap.rs`            | Default keybindings and key sequence lookup                                 |
 | `config/theme.rs`             | Theme definitions and style resolution                                      |
@@ -59,6 +59,7 @@ flowchart LR
 
 - Event/UI threads never await API calls. `AppClient::handle_request` takes captured inputs, not shared state. Only the dispatcher publishes playback results.
 - Running-app CLI playback commands acknowledge enqueueing; `connect` waits for the transfer result. Standalone CLI commands execute directly.
+- The ncspot HTTP middleware uses `Retry-After` on `429` responses to set a shared cooldown. Only GETs wait and retry; writes proceed immediately.
 
 ### Playback FIFO
 
@@ -82,7 +83,7 @@ flowchart TD
 - Manual, periodic, and end-of-track reads start immediately when idle; otherwise they share pending work. Consume `playback_changed` only when idle: streaming events (including volume changes) during a delay or read retain one follow-up without moving the first deadline.
 - Spotify's playback API is eventually consistent. The one-second delay reduces stale reads but cannot guarantee freshness. Accept the returned snapshot even if it differs from local state. A failed required read clears playback before queued commands resume.
 
-### Context loading and HTTP sharing
+### Context loading
 
 ```mermaid
 flowchart TD
@@ -95,8 +96,7 @@ flowchart TD
     Owner -->|Yes| Publish["Publish to AppData"]
 ```
 
-- **Dispatcher:** Deduplicate the whole load by URI. Liked tracks bypass completed cache hits. Repeated reads queue one follow-up; an intervening library edit also invalidates the active result and its staged cache file.
-- **HTTP middleware:** Share only overlapping ncspot GETs with equivalent URLs, never completed responses. `GET /me/player` bypasses sharing. Successful non-player writes through either API identity prevent new reads from joining pre-write requests.
+The dispatcher deduplicates a whole context load by URI, including all pages. Opening Liked Tracks refreshes both the cached list and `UserData::saved_tracks`. Repeated Liked Tracks requests during a load queue one follow-up; a library edit also invalidates the active result and its staged file.
 
 ### Feature flags
 
