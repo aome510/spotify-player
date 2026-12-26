@@ -326,6 +326,7 @@ Image rendering is powered by [`ratatui-image`](https://github.com/benjajaja/rat
 **Notes**:
 
 - For tracks, `spotify_player` prefers square artwork from the current release, even when Spotify lists a music video frame first.
+- By default, the cover area adapts to the image's aspect ratio and uses at most half the playback window's columns. Set `cover_img_length` to a non-zero value to keep the text at a fixed position.
 - Protocol detection queries the terminal via stdio. In nested terminals (e.g. Neovim's floating terminal), the query does not reach the outer terminal emulator, so the protocol falls back to block characters.
 
 Image rendering examples:
