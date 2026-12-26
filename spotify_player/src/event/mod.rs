@@ -127,7 +127,7 @@ fn unavailable_mouse_controls_skip_requests_but_report_send_failures() {
     handle_mouse_event(click, &tx, &state).unwrap();
     let mut playback = crate::client::tests::local_playback();
     playback.device.volume_percent = None;
-    state.player.write().apply_playback(Some(playback), true);
+    state.player.write().apply_playback(Some(playback));
     send_relative(&state, &tx, PlayerAction::ChangeVolume(5)).unwrap();
     assert!(rx.is_empty());
     drop(rx);

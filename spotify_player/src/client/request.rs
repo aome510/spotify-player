@@ -22,22 +22,15 @@ pub enum PlayerRequest {
     StartPlayback(Playback, Option<bool>),
 }
 
-/// Input resolved against the same snapshot as the target device.
+#[derive(Clone, Debug)]
+/// Relative controls stay unresolved until the previous command finishes.
 pub enum PlayerAction {
     Command(PlayerRequest),
     ChangeVolume(i32),
     SetVolume(u8),
     SeekBy(chrono::Duration),
-    SeekFrom {
-        progress: chrono::Duration,
-        delta: chrono::Duration,
-        playback: PlaybackMetadata,
-    },
-    SeekAt {
-        column: u16,
-        width: u16,
-    },
-    TransferTo(usize),
+    SeekAt { column: u16, width: u16 },
+    TransferTo(String),
 }
 
 impl From<PlayerRequest> for PlayerAction {
@@ -73,12 +66,12 @@ pub enum ClientRequest {
     },
     AddToLibrary(Item),
     DeleteFromLibrary(ItemId),
-    Player {
-        command: PlayerRequest,
-        playback: Option<PlaybackMetadata>,
-        #[cfg(feature = "streaming")]
-        streaming: bool,
+    Player(PlayerAction),
+    Connect {
+        device_id: String,
+        reply: flume::Sender<Result<()>>,
     },
+    InitializePlayback(super::PlaybackInit),
     GetCurrentUserQueue,
     GetLyrics {
         track_id: TrackId<'static>,
@@ -94,13 +87,15 @@ pub enum ClientRequest {
 
 impl ClientRequest {
     pub fn player(state: &State, action: impl Into<PlayerAction>) -> Result<Self> {
-        let (command, playback) = action.into().resolve(&state.player.read())?;
-        Ok(Self::Player {
-            command,
-            playback,
-            #[cfg(feature = "streaming")]
-            streaming: state.is_streaming_enabled(),
-        })
+        let action = action.into();
+        // Report unavailable controls to the caller without freezing their values.
+        if !matches!(action, PlayerAction::Command(_)) {
+            let (command, _) = action.clone().resolve(&state.player.read())?;
+            if matches!(action, PlayerAction::SeekAt { .. }) {
+                return Ok(Self::Player(command.into()));
+            }
+        }
+        Ok(Self::Player(action))
     }
 }
 
@@ -109,20 +104,17 @@ impl PlayerAction {
         self,
         player: &PlayerState,
     ) -> Result<(PlayerRequest, Option<PlaybackMetadata>)> {
+        let playback = player.playback_metadata();
+        let duration = || match player.currently_playing() {
+            Some(rspotify::model::PlayableItem::Track(track)) => Some(track.duration),
+            Some(rspotify::model::PlayableItem::Episode(episode)) => Some(episode.duration),
+            _ => None,
+        };
         let volume = || {
-            player
-                .buffered_playback
+            playback
                 .as_ref()
                 .and_then(|p| p.volume)
                 .context("playback has no volume")
-        };
-        let seek = |progress: chrono::Duration, delta: chrono::Duration| -> Result<_> {
-            let position = progress
-                .checked_add(&delta)
-                .context("invalid seek position")?;
-            Ok(PlayerRequest::SeekTrack(
-                position.max(chrono::Duration::zero()),
-            ))
         };
         let command = match self {
             Self::Command(command) => command,
@@ -133,26 +125,17 @@ impl PlayerAction {
                 volume()?;
                 PlayerRequest::Volume(percent)
             }
-            Self::SeekBy(delta) => seek(
-                player
+            Self::SeekBy(delta) => {
+                let position = player
                     .playback_progress()
-                    .context("playback has no progress")?,
-                delta,
-            )?,
-            Self::SeekFrom {
-                progress,
-                delta,
-                playback,
-            } => {
-                return Ok((seek(progress, delta)?, Some(playback)));
+                    .context("playback has no progress")?
+                    .checked_add(&delta)
+                    .context("invalid seek position")?;
+                let position = position.max(chrono::Duration::zero());
+                PlayerRequest::SeekTrack(duration().map_or(position, |end| position.min(end)))
             }
             Self::SeekAt { column, width } => {
-                use rspotify::model::PlayableItem;
-                let duration = match player.currently_playing() {
-                    Some(PlayableItem::Track(track)) => track.duration,
-                    Some(PlayableItem::Episode(episode)) => episode.duration,
-                    _ => anyhow::bail!("playback has no duration"),
-                };
+                let duration = duration().context("playback has no duration")?;
                 anyhow::ensure!(column < width, "seek position outside progress bar");
                 let ms = duration
                     .num_milliseconds()
@@ -161,16 +144,12 @@ impl PlayerAction {
                     / i64::from(width);
                 PlayerRequest::SeekTrack(chrono::Duration::milliseconds(ms))
             }
-            Self::TransferTo(index) => {
-                let device = player
-                    .devices
-                    .get(index)
-                    .context("device is no longer available")?;
+            Self::TransferTo(device_id) => {
                 let playing = player.playback.as_ref().is_some_and(|p| p.is_playing);
-                PlayerRequest::TransferPlayback(device.id.clone(), playing)
+                PlayerRequest::TransferPlayback(device_id, playing)
             }
         };
-        Ok((command, player.buffered_playback.clone()))
+        Ok((command, playback))
     }
 }
 
@@ -180,33 +159,31 @@ mod tests {
     use crate::client::tests::local_playback;
 
     #[test]
-    fn relative_controls_capture_the_command_and_target_together() {
+    fn relative_controls_resolve_against_the_latest_playback() {
         crate::config::init_test_config();
         let state = State::new(false, std::sync::Arc::default());
         let mut playback = local_playback();
         playback.is_playing = false;
         playback.progress = Some(chrono::Duration::seconds(12));
-        state.player.write().apply_playback(Some(playback), true);
+        state.player.write().apply_playback(Some(playback.clone()));
 
         let volume = ClientRequest::player(&state, PlayerAction::ChangeVolume(60)).unwrap();
         let seek =
             ClientRequest::player(&state, PlayerAction::SeekBy(chrono::Duration::seconds(-5)))
                 .unwrap();
-        state.player.write().apply_playback(None, true);
-
-        let ClientRequest::Player {
-            command: PlayerRequest::Volume(100),
-            playback: Some(target),
-            ..
-        } = volume
-        else {
-            panic!("expected a bounded volume change");
+        playback.device.volume_percent = Some(45);
+        playback.progress = Some(chrono::Duration::seconds(3));
+        state.player.write().apply_playback(Some(playback));
+        let (ClientRequest::Player(volume), ClientRequest::Player(seek)) = (volume, seek) else {
+            panic!("expected player actions");
         };
-        assert_eq!(target.volume, Some(50));
-        assert_eq!(target.device_id.as_deref(), Some("local"));
-        assert!(matches!(seek, ClientRequest::Player {
-            command: PlayerRequest::SeekTrack(position), playback: Some(original), ..
-        } if position == chrono::Duration::seconds(7) && original == target));
+        assert!(matches!(
+            volume.resolve(&state.player.read()).unwrap().0,
+            PlayerRequest::Volume(100)
+        ));
+        assert!(matches!(seek.resolve(&state.player.read()).unwrap().0,
+            PlayerRequest::SeekTrack(position) if position.is_zero()));
+        state.player.write().apply_playback(None);
         assert!(ClientRequest::player(&state, PlayerAction::ChangeVolume(1)).is_err());
     }
 }

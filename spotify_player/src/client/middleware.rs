@@ -370,6 +370,11 @@ impl Middleware for SpotifyApiMiddleware {
         let url = request.url().to_owned();
 
         if method == Method::GET {
+            // The dispatcher coalesces playback reads. Sharing a pre-command GET here
+            // would let its obsolete response masquerade as the post-command sync.
+            if url.path().ends_with("/me/player") {
+                return self.run_get_with_retries(request, extensions, next).await;
+            }
             return self.run_get(request, extensions, next).await;
         }
 

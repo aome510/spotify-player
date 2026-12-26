@@ -4,25 +4,15 @@ use anyhow::Result;
 use rspotify::model::{CurrentPlaybackContext, CurrentUserQueue, PrivateUser};
 
 use crate::state::{
-    Album, Artist, Category, Context, Device, Item, ItemId, Lyrics, PlaybackMetadata, Playlist,
+    Album, Artist, Category, Context, Device, Item, ItemId, Lyrics, PlaybackUpdate, Playlist,
     PlaylistFolderItem, SearchResults, Show, Track, TrackId,
 };
 
 pub(super) enum ClientResponse {
     Done,
     CurrentPlayback(Option<Box<CurrentPlaybackContext>>),
-    PlayerUpdated {
-        before: Option<PlaybackMetadata>,
-        after: Option<PlaybackMetadata>,
-        wrote_volume: bool,
-    },
-    RefreshPlayback(Result<()>),
-    PlaybackNotFound {
-        stale: PlaybackMetadata,
-        error: anyhow::Error,
-        #[cfg(feature = "streaming")]
-        action: Option<super::InactiveDeviceAction>,
-    },
+    PlayerUpdated(PlaybackUpdate),
+    PlaybackLost(Result<()>),
     CurrentUser(Box<PrivateUser>),
     Devices(Vec<Device>),
     BrowseCategories(Vec<Category>),

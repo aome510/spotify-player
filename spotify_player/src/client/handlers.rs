@@ -61,10 +61,8 @@ fn handle_playback_change_event(
     handler_state: &mut PlayerEventHandlerState,
 ) -> anyhow::Result<()> {
     let player = state.player.read();
-    let (Some(playback), Some(item)) = (
-        player.buffered_playback.as_ref(),
-        player.currently_playing(),
-    ) else {
+    let (Some(playback), Some(item)) = (player.playback.as_ref(), player.currently_playing())
+    else {
         return Ok(());
     };
     let (duration, name) = match item {
@@ -256,7 +254,7 @@ pub fn start_player_event_watcher(state: &SharedState, client_pub: &flume::Sende
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{PlaybackMetadata, State};
+    use crate::state::State;
     use rspotify::model::{CurrentUserQueue, TrackId};
     use std::sync::Arc;
 
@@ -270,9 +268,7 @@ mod tests {
             last_queue_refresh: None,
         };
         let playback = crate::client::tests::local_playback();
-        state.player.write().buffered_playback = Some(PlaybackMetadata::from_playback(&playback));
-        state.player.write().playback = Some(playback);
-        state.player.write().playback_last_updated_time = Some(Instant::now());
+        state.player.write().apply_playback(Some(playback));
         (state, handler)
     }
 

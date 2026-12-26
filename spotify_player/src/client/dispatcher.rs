@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use rspotify::model::Id as _;
@@ -17,11 +20,12 @@ use crate::state::{
 
 const PLAYBACK_REFRESH_DELAY: Duration = Duration::from_secs(1);
 
-async fn wait_for_playback_refresh(state: &SharedState) {
-    state.playback_changed.notified().await;
-    // Notify retains one more change while we wait or fetch. Start its delay only
-    // after the preceding fetch completes, outside the middleware's GET reuse window.
-    tokio::time::sleep(PLAYBACK_REFRESH_DELAY).await;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaybackTask {
+    Idle,
+    Reading(Id),
+    Writing(Id),
+    Pending(Instant),
 }
 
 struct CompletedRequest {
@@ -45,8 +49,8 @@ pub struct RequestDispatcher<'a> {
     // A URI can be reused after invalidation while its old task is still running.
     contexts: HashMap<String, Id>,
     liked_refresh: LikedRefresh,
-    scheduled_playback: Option<Id>,
-    reconcile_after: Option<Instant>,
+    playback: PlaybackTask,
+    commands: VecDeque<ClientRequest>,
     closed: bool,
 }
 
@@ -58,24 +62,32 @@ impl<'a> RequestDispatcher<'a> {
             tasks: JoinSet::new(),
             contexts: HashMap::new(),
             liked_refresh: LikedRefresh::None,
-            scheduled_playback: None,
-            reconcile_after: None,
+            playback: PlaybackTask::Idle,
+            commands: VecDeque::new(),
             closed: false,
         }
     }
 
     pub async fn run(mut self, requests: flume::Receiver<ClientRequest>) {
         let mut reconnect = std::pin::pin!(handlers::wait_for_reconnect(self.state, self.client));
-        let mut refresh = std::pin::pin!(wait_for_playback_refresh(self.state));
         while !self.closed || !self.tasks.is_empty() {
+            let playback = self.playback;
             tokio::select! {
                 request = requests.recv_async(), if !self.closed => match request {
                     Ok(request) => self.dispatch(request),
                     Err(_) => self.closed = true,
                 },
-                () = &mut refresh, if !self.closed && self.scheduled_playback.is_none() => {
-                    self.scheduled_playback = Some(self.spawn_request(ClientRequest::GetCurrentPlayback));
-                    refresh.set(wait_for_playback_refresh(self.state));
+                () = self.state.playback_changed.notified(), if !self.closed && !matches!(playback, PlaybackTask::Reading(_)) => {
+                    if playback == PlaybackTask::Idle {
+                        self.schedule_refresh();
+                    }
+                }
+                () = async {
+                    if let PlaybackTask::Pending(at) = playback {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if !self.closed && matches!(playback, PlaybackTask::Pending(_)) => {
+                    self.refresh_playback();
                 }
                 result = self.complete_next(), if !self.tasks.is_empty() => {
                     if let Err(err) = result {
@@ -84,11 +96,25 @@ impl<'a> RequestDispatcher<'a> {
                 }
                 init = &mut reconnect, if !self.closed => {
                     self.reset_caches();
-                    self.client.start_playback_initialization(self.state, init);
+                    self.dispatch(ClientRequest::InitializePlayback(init));
                     reconnect.set(handlers::wait_for_reconnect(self.state, self.client));
                 }
             }
         }
+    }
+
+    fn schedule_refresh(&mut self) {
+        self.playback = PlaybackTask::Pending(Instant::now() + PLAYBACK_REFRESH_DELAY);
+    }
+
+    fn refresh_playback(&mut self) {
+        self.playback =
+            PlaybackTask::Reading(self.spawn_request(ClientRequest::GetCurrentPlayback));
+    }
+
+    fn start_command(&mut self, request: ClientRequest) {
+        // Replacing the read's ID revokes its right to publish, without waiting for it.
+        self.playback = PlaybackTask::Writing(self.spawn_request(request));
     }
 
     fn reset_caches(&mut self) {
@@ -124,6 +150,22 @@ impl<'a> RequestDispatcher<'a> {
     fn dispatch(&mut self, request: ClientRequest) {
         let data = &self.state.data;
         match &request {
+            ClientRequest::Player(_)
+            | ClientRequest::Connect { .. }
+            | ClientRequest::InitializePlayback(_) => {
+                if matches!(self.playback, PlaybackTask::Writing(_)) {
+                    self.commands.push_back(request);
+                } else {
+                    self.start_command(request);
+                }
+                return;
+            }
+            ClientRequest::GetCurrentPlayback => {
+                if self.playback == PlaybackTask::Idle {
+                    self.refresh_playback();
+                }
+                return;
+            }
             ClientRequest::GetContext(id) => {
                 let uri = id.uri();
                 if self.contexts.contains_key(&uri) {
@@ -152,6 +194,26 @@ impl<'a> RequestDispatcher<'a> {
     fn spawn_request(&mut self, request: ClientRequest) -> Id {
         let client = self.client.clone();
         let span = tracing::info_span!("client_request", ?request);
+        if let ClientRequest::Player(action) = request {
+            let input = action.resolve(&self.state.player.read());
+            #[cfg(feature = "streaming")]
+            let streaming = self.state.is_streaming_enabled();
+            return self.spawn(
+                async move {
+                    let (command, playback) = input?;
+                    client
+                        .execute_player_command(
+                            command,
+                            playback,
+                            #[cfg(feature = "streaming")]
+                            streaming,
+                        )
+                        .await
+                },
+                span,
+                Instant::now(),
+            );
+        }
         #[cfg(feature = "streaming")]
         let include_integrated =
             matches!(request, ClientRequest::GetDevices) && self.state.is_streaming_enabled();
@@ -200,9 +262,18 @@ impl<'a> RequestDispatcher<'a> {
             Ok(pair) => pair,
             Err(err) => (err.id(), Err(err.into())),
         };
+        let initialized = matches!(&response, Ok(completed) if matches!(completed.response, ClientResponse::CurrentPlayback(_)));
         let result = response.and_then(|response| self.apply(id, response));
-        if self.scheduled_playback == Some(id) {
-            self.scheduled_playback = None;
+        if self.playback == PlaybackTask::Writing(id) {
+            if let Some(next) = self.commands.pop_front() {
+                self.start_command(next);
+            } else if initialized {
+                self.playback = PlaybackTask::Idle;
+            } else {
+                self.schedule_refresh();
+            }
+        } else if self.playback == PlaybackTask::Reading(id) {
+            self.playback = PlaybackTask::Idle;
         }
         if result.is_err() {
             self.contexts.retain(|_, owner| *owner != id);
@@ -235,16 +306,12 @@ impl<'a> RequestDispatcher<'a> {
         match completed.response {
             Response::Done => {}
             Response::CurrentPlayback(playback) => {
-                // A read started before Spotify had time to apply a conflicting write
-                // must not consume the pending reconciliation.
-                let reconcile = self
-                    .reconcile_after
-                    .take_if(|at| completed.started >= *at)
-                    .is_some();
-                let changed = state.player.write().apply_playback(
-                    playback.map(|p| *p),
-                    reconcile || self.scheduled_playback != Some(id),
-                );
+                if self.playback != PlaybackTask::Reading(id)
+                    && self.playback != PlaybackTask::Writing(id)
+                {
+                    return Ok(());
+                }
+                let changed = state.player.write().apply_playback(playback.map(|p| *p));
                 if changed {
                     let client = self.client.clone();
                     let state = state.clone();
@@ -259,58 +326,12 @@ impl<'a> RequestDispatcher<'a> {
                     return Ok(());
                 }
             }
-            Response::PlayerUpdated {
-                before,
-                after,
-                wrote_volume,
-            } => {
-                let conflict =
-                    state
-                        .player
-                        .write()
-                        .apply_player_update(before, after, wrote_volume);
-                if conflict || self.reconcile_after.is_some() {
-                    self.reconcile_after = Some(Instant::now() + PLAYBACK_REFRESH_DELAY);
-                }
-                state.playback_changed.notify_one();
+            Response::PlayerUpdated(update) => {
+                state.player.write().apply_player_update(update);
             }
-            Response::RefreshPlayback(result) => {
-                state.playback_changed.notify_one();
+            Response::PlaybackLost(result) => {
+                state.player.write().apply_playback(None);
                 result?;
-            }
-            Response::PlaybackNotFound {
-                stale,
-                error,
-                #[cfg(feature = "streaming")]
-                action,
-            } => {
-                // A newer command may have changed the device while the request was in flight.
-                {
-                    let mut player = state.player.write();
-                    if player.buffered_playback.as_ref() != Some(&stale) {
-                        return Err(error);
-                    }
-                    player.buffered_playback = None;
-                }
-                #[cfg(feature = "streaming")]
-                if let Some(action) = action {
-                    let client = self.client.clone();
-                    self.spawn(
-                        async move {
-                            let result = match client.recover_playback(action, Some(&stale)).await {
-                                Ok(super::RecoveryOutcome::Transferred(result)) => result,
-                                Ok(_) => Err(error),
-                                Err(err) => Err(err),
-                            };
-                            Ok(Response::RefreshPlayback(result))
-                        },
-                        completed.span.clone(),
-                        completed.started,
-                    );
-                    return Ok(());
-                }
-                state.playback_changed.notify_one();
-                return Err(error);
             }
             Response::CurrentUser(user) => state.data.write().user_data.user = Some(*user),
             Response::Devices(devices) => state.player.write().devices = devices,
@@ -468,8 +489,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn player_command_uses_its_snapshot_without_restoring_a_cleared_buffer() {
+    async fn old_read_cannot_undo_a_pause_or_publish_a_new_track() {
         let server = MockServer::start().await;
+        let mut old = local_playback();
+        old.device.id = Some("old".into());
+        old.item = None;
+        expect_request(
+            &server,
+            "GET",
+            "/v1/me/player",
+            ResponseTemplate::new(200).set_body_json(old),
+        )
+        .await;
         Mock::given(method("PUT"))
             .and(path("/v1/me/player/pause"))
             .and(wiremock::matchers::query_param("device_id", "local"))
@@ -478,55 +509,63 @@ mod tests {
             .mount(&server)
             .await;
         let (client, state) = mock_app(&server).await;
-        state
-            .player
-            .write()
-            .apply_playback(Some(local_playback()), true);
-        let request = ClientRequest::player(&state, PlayerRequest::ResumePause).unwrap();
-        state.player.write().buffered_playback = None;
-
+        state.player.write().apply_playback(Some(local_playback()));
         let mut dispatcher = RequestDispatcher::new(&client, &state);
-        dispatcher.dispatch(request);
+        dispatcher.dispatch(ClientRequest::GetCurrentPlayback);
         let (id, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
-        assert!(state.player.read().buffered_playback.is_none());
+        dispatcher
+            .execute(ClientRequest::player(&state, PlayerRequest::ResumePause).unwrap())
+            .await
+            .unwrap();
+        let updated = state.player.read().playback_last_updated_time;
         dispatcher.apply(id, result.unwrap()).unwrap();
-        assert!(state.player.read().buffered_playback.is_none());
+        let player = state.player.read();
+        let current = player.current_playback().unwrap();
+        assert_eq!(player.playback_last_updated_time, updated);
+        assert!(current.item.is_some());
+        assert!(!current.is_playing);
+        assert_eq!(current.device.id.as_deref(), Some("local"));
     }
 
     #[tokio::test]
-    async fn delayed_volume_only_updates_the_original_devices_volume() {
+    async fn queued_volume_and_seek_commands_accumulate_before_refresh() {
         let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/v1/me/player/volume"))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(3)
-            .mount(&server)
-            .await;
+        for (endpoint, key, value) in [
+            ("volume", "volume_percent", "55"),
+            ("volume", "volume_percent", "60"),
+            ("seek", "position_ms", "7000"),
+            ("seek", "position_ms", "12000"),
+        ] {
+            Mock::given(method("PUT"))
+                .and(path(format!("/v1/me/player/{endpoint}")))
+                .and(wiremock::matchers::query_param(key, value))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
         let (client, state) = mock_app(&server).await;
         let mut dispatcher = RequestDispatcher::new(&client, &state);
         let mut playback = local_playback();
-        state
-            .player
-            .write()
-            .apply_playback(Some(playback.clone()), true);
-        let request = ClientRequest::player(&state, PlayerRequest::Volume(25)).unwrap();
         playback.is_playing = false;
-        playback.shuffle_state = true;
-        for (device, volume, expected) in [("local", 50, 25), ("local", 80, 80), ("phone", 50, 50)]
-        {
-            playback.device.id = Some(device.into());
-            playback.device.volume_percent = Some(volume);
-            state
-                .player
-                .write()
-                .apply_playback(Some(playback.clone()), true);
-            dispatcher.execute(request.clone()).await.unwrap();
-            let current = state.player.read().current_playback().unwrap();
-            assert_eq!(current.device.id, playback.device.id);
-            assert_eq!(current.device.volume_percent, Some(expected));
-            assert!(!current.is_playing);
-            assert!(current.shuffle_state);
+        playback.progress = Some(chrono::Duration::seconds(2));
+        state.player.write().apply_playback(Some(playback));
+        use crate::client::PlayerAction;
+        for action in [
+            PlayerAction::ChangeVolume(5),
+            PlayerAction::SeekBy(chrono::Duration::seconds(5)),
+        ] {
+            let request = ClientRequest::player(&state, action).unwrap();
+            dispatcher.dispatch(request.clone());
+            dispatcher.dispatch(request);
         }
+        assert_eq!(dispatcher.tasks.len(), 1);
+        for _ in 0..4 {
+            dispatcher.complete_next().await.unwrap();
+        }
+        let current = state.player.read().current_playback().unwrap();
+        assert_eq!(current.device.volume_percent, Some(60));
+        assert_eq!(current.progress, Some(chrono::Duration::seconds(12)));
     }
 
     #[tokio::test]
@@ -541,114 +580,41 @@ mod tests {
             ("other", Some(0), false),
         ] {
             let mut playback = local_playback();
-            player.apply_playback(Some(playback.clone()), true);
-            player.buffered_playback.as_mut().unwrap().mute_state = Some(50);
+            player.apply_playback(Some(playback.clone()));
+            player.apply_player_update(crate::state::PlaybackUpdate::Mute(50));
             playback.device.id = Some(device.into());
             playback.device.volume_percent = volume;
-            player.apply_playback(Some(playback), true);
-            let buffer = player.buffered_playback.as_ref().unwrap();
-            assert_eq!(buffer.mute_state, muted.then_some(50));
-            assert_eq!(buffer.volume, if muted { Some(50) } else { volume });
+            player.apply_playback(Some(playback));
+            assert_eq!(player.mute_state, muted.then_some(50));
+            assert_eq!(
+                player.current_playback().unwrap().device.volume_percent,
+                volume
+            );
         }
     }
 
     #[tokio::test]
-    async fn scheduled_refresh_reconciles_conflicting_volume_commands() {
+    async fn failed_command_does_not_block_queued_toggles() {
         let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/v1/me/player/volume"))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(6)
-            .mount(&server)
-            .await;
-        let (client, state) = mock_app(&server).await;
-        let mut dispatcher = RequestDispatcher::new(&client, &state);
-        for (first, expected) in [
-            (PlayerRequest::Volume(25), 80),
-            (PlayerRequest::Volume(25), 50),
-            (PlayerRequest::ToggleMute, 25),
+        for (endpoint, status) in [
+            ("/v1/me/player/pause", 500),
+            ("/v1/me/player/pause", 204),
+            ("/v1/me/player/play", 204),
         ] {
-            state
-                .player
-                .write()
-                .apply_playback(Some(local_playback()), true);
-            let requests = [first, PlayerRequest::Volume(expected)]
-                .map(|command| ClientRequest::player(&state, command).unwrap());
-            for request in requests {
-                dispatcher.execute(request).await.unwrap();
-            }
-
-            let mut playback = local_playback();
-            playback.device.volume_percent = Some(u32::from(expected));
-            if expected == 80 {
-                expect_request(
-                    &server,
-                    "GET",
-                    "/v1/me/player",
-                    ResponseTemplate::new(200).set_body_json(&playback),
-                )
-                .await;
-                let old = dispatcher.spawn_request(ClientRequest::GetCurrentPlayback);
-                dispatcher.scheduled_playback = Some(old);
-                let (_, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
-                expect_request(
-                    &server,
-                    "PUT",
-                    "/v1/me/player/pause",
-                    ResponseTemplate::new(204),
-                )
-                .await;
-                dispatcher
-                    .execute(ClientRequest::player(&state, PlayerRequest::Pause).unwrap())
-                    .await
-                    .unwrap();
-                dispatcher.apply(old, result.unwrap()).unwrap();
-                assert!(!state.player.read().current_playback().unwrap().is_playing);
-                playback.is_playing = false;
-            }
-            if expected == 50 {
-                // The leading read may still return an intermediate volume.
-                let mut early = local_playback();
-                early.device.volume_percent = Some(40);
-                expect_request(
-                    &server,
-                    "GET",
-                    "/v1/me/player",
-                    ResponseTemplate::new(200).set_body_json(early),
-                )
-                .await;
-                dispatcher.scheduled_playback =
-                    Some(dispatcher.spawn_request(ClientRequest::GetCurrentPlayback));
-                dispatcher.complete_next().await.unwrap();
-                assert_eq!(
-                    state
-                        .player
-                        .read()
-                        .current_playback()
-                        .unwrap()
-                        .device
-                        .volume_percent,
-                    Some(25)
-                );
-            }
-            tokio::time::pause();
-            tokio::time::advance(PLAYBACK_REFRESH_DELAY).await;
-            tokio::time::resume();
-            expect_request(
-                &server,
-                "GET",
-                "/v1/me/player",
-                ResponseTemplate::new(200).set_body_json(playback),
-            )
-            .await;
-            dispatcher.scheduled_playback =
-                Some(dispatcher.spawn_request(ClientRequest::GetCurrentPlayback));
-            dispatcher.complete_next().await.unwrap();
-            let player = state.player.read();
-            let current = player.buffered_playback.as_ref().unwrap();
-            assert_eq!(current.volume, Some(u32::from(expected)));
-            assert_eq!(current.mute_state, None);
+            expect_request(&server, "PUT", endpoint, ResponseTemplate::new(status)).await;
         }
+        let (client, state) = mock_app(&server).await;
+        state.player.write().apply_playback(Some(local_playback()));
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        for _ in 0..3 {
+            dispatcher.dispatch(ClientRequest::player(&state, PlayerRequest::ResumePause).unwrap());
+        }
+        assert!(dispatcher.complete_next().await.is_err());
+        assert!(state.player.read().current_playback().unwrap().is_playing);
+        dispatcher.complete_next().await.unwrap();
+        assert!(!state.player.read().current_playback().unwrap().is_playing);
+        dispatcher.complete_next().await.unwrap();
+        assert!(state.player.read().current_playback().unwrap().is_playing);
     }
 
     #[tokio::test]
@@ -671,19 +637,110 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bursts_get_one_trailing_refresh_and_isolated_changes_get_none() {
+    async fn command_supersedes_a_slow_get_and_syncs_once_after_the_queue_drains() {
+        let server = MockServer::start().await;
+        let (mut client, state) = mock_app(&server).await;
+        client.api_client = crate::client::WebApiClient::new(
+            crate::client::spotify::tests::client(&server, true).await,
+            None,
+        );
+        let mut playback = local_playback();
+        playback.progress = Some(chrono::Duration::seconds(4));
+        state.player.write().apply_playback(Some(playback.clone()));
+        expect_request(
+            &server,
+            "GET",
+            "/v1/me/player",
+            ResponseTemplate::new(200)
+                .set_body_json(&playback)
+                .set_delay(Duration::from_millis(800)),
+        )
+        .await;
+        expect_request(
+            &server,
+            "PUT",
+            "/v1/me/player/pause",
+            ResponseTemplate::new(204),
+        )
+        .await;
+        expect_request(
+            &server,
+            "PUT",
+            "/v1/me/player/shuffle",
+            ResponseTemplate::new(204).set_delay(Duration::from_millis(400)),
+        )
+        .await;
+        playback.is_playing = false;
+        playback.shuffle_state = true;
+        playback.device.volume_percent = Some(37);
+        expect_request(
+            &server,
+            "GET",
+            "/v1/me/player",
+            ResponseTemplate::new(200).set_body_json(playback),
+        )
+        .await;
+
+        let (tx, rx) = flume::unbounded();
+        let dispatcher = tokio::spawn({
+            let state = state.clone();
+            async move { RequestDispatcher::new(&client, &state).run(rx).await }
+        });
+        let wait_until = async |ready: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !ready() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "playback did not change"
+                );
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::pause();
+        tx.send(ClientRequest::GetCurrentPlayback).unwrap();
+        let start = std::time::Instant::now();
+        while server.received_requests().await.unwrap().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            tokio::task::yield_now().await;
+        }
+        for command in [PlayerRequest::Pause, PlayerRequest::Shuffle] {
+            tx.send(ClientRequest::player(&state, command).unwrap())
+                .unwrap();
+        }
+        let current = || state.player.read().current_playback().unwrap();
+        wait_until(&|| !current().is_playing).await;
+        let paused_at = current().progress;
+        tx.send(ClientRequest::GetCurrentPlayback).unwrap();
+        while server.received_requests().await.unwrap().len() < 3 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(401)).await;
+        wait_until(&|| current().shuffle_state).await;
+        tx.send(ClientRequest::GetCurrentPlayback).unwrap();
+        tokio::time::advance(Duration::from_millis(999)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert!(!current().is_playing);
+        assert_eq!(current().progress, paused_at);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        wait_until(&|| current().device.volume_percent == Some(37)).await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        drop(tx);
+        dispatcher.await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn pending_refresh_absorbs_manual_requests_and_streaming_bursts() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1/me/player"))
             .respond_with(ResponseTemplate::new(204))
-            .expect(4)
+            .expect(3)
             .mount(&server)
             .await;
         let (client, state) = mock_app(&server).await;
-        client
-            .spotify
-            .set_session(client.auth_config.session())
-            .await;
         let (tx, rx) = flume::unbounded();
         let dispatcher = tokio::task::spawn({
             let state = state.clone();
@@ -702,11 +759,12 @@ mod tests {
         };
 
         tokio::time::pause();
-        state.playback_changed.notify_one();
-        tokio::task::yield_now().await;
         tx.send(ClientRequest::GetCurrentPlayback).unwrap();
         wait_for_refresh(None).await;
         let immediate = last_update();
+        state.playback_changed.notify_one();
+        tokio::task::yield_now().await;
+        tx.send(ClientRequest::GetCurrentPlayback).unwrap();
         for _ in 0..9 {
             tokio::time::advance(Duration::from_millis(100)).await;
             state.playback_changed.notify_one();
@@ -716,12 +774,6 @@ mod tests {
         tokio::time::advance(Duration::from_millis(101)).await;
         wait_for_refresh(immediate).await;
 
-        let first = last_update();
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(999)).await;
-        assert_eq!(last_update(), first);
-        tokio::time::advance(Duration::from_millis(2)).await;
-        wait_for_refresh(first).await;
         let trailing = last_update();
         state.playback_changed.notify_one();
         tokio::task::yield_now().await;
@@ -736,10 +788,6 @@ mod tests {
     async fn dispatcher_publishes_while_the_request_channel_is_idle() {
         let server = playlist_server(1).await;
         let (client, state) = mock_app(&server).await;
-        client
-            .spotify
-            .set_session(client.auth_config.session())
-            .await;
         let (tx, rx) = flume::unbounded();
         let id = ContextId::Playlist(PlaylistId::from_id("mix").unwrap());
         tx.send(ClientRequest::GetContext(id.clone())).unwrap();

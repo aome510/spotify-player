@@ -306,7 +306,15 @@ pub fn handle_key_sequence_for_popup(
                 device_count,
                 |_, _| {},
                 |ui: &mut UIStateGuard, id: usize| -> Result<()> {
-                    client_pub.send(ClientRequest::player(state, PlayerAction::TransferTo(id))?)?;
+                    let device_id = state
+                        .player
+                        .read()
+                        .devices
+                        .get(id)
+                        .context("device is no longer available")?
+                        .id
+                        .clone();
+                    client_pub.send(ClientRequest::Player(PlayerAction::TransferTo(device_id)))?;
                     ui.popup = None;
                     Ok(())
                 },

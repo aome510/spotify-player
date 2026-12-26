@@ -48,7 +48,7 @@ Multiple OS threads communicate via `flume` channels and `Arc<State>`:
 - **Player-event watcher** — polls librespot playback state, sends `ClientRequest`s
 - **Media-control thread** — OS media key events (feature-gated)
 
-Event/UI threads never call async functions directly. They capture inputs such as buffered playback in `ClientRequest` and send it over a `flume` channel. `AppClient::handle_request` takes no shared application state. The dispatcher applies typed responses, including local device and playlist folder information. Manual restarts notify the session watcher so they share the automatic reconnect path.
+Event/UI threads never call async functions directly. They send `ClientRequest` values over a `flume` channel. The dispatcher runs player commands in FIFO order, resolving relative controls against `PlayerState` at execution time. Other requests run concurrently. Only the dispatcher publishes playback changes; a command supersedes any older playback read and the queue drains before the one-second sync delay begins. `AppClient::handle_request` takes no shared application state. Manual restarts notify the session watcher so they share the automatic reconnect path.
 
 ### Feature flags
 
