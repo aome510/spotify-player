@@ -58,6 +58,7 @@ flowchart LR
 ```
 
 - Event/UI threads never await API calls. `AppClient::handle_request` takes captured inputs, not shared state. Only the dispatcher publishes playback results.
+- Replace the current session only after the new connection succeeds. An invalid session must remain visible to the watcher so it retries a failed reconnect.
 - Running-app CLI playback commands acknowledge enqueueing; `connect` waits for the transfer result. Standalone CLI commands execute directly.
 - The ncspot HTTP middleware uses `Retry-After` on `429` responses to set a shared cooldown. Only GETs wait and retry; writes proceed immediately.
 
@@ -96,7 +97,7 @@ flowchart TD
     Owner -->|Yes| Publish["Publish to AppData"]
 ```
 
-The dispatcher deduplicates a whole context load by URI, including all pages. Opening Liked Tracks refreshes both the ordered context and `UserData::saved_tracks`. Repeated requests during a load queue one follow-up; a library edit also invalidates the active result. Library files are best-effort startup caches: write them off the dispatcher loop and check task ownership before publishing to memory.
+The dispatcher deduplicates a whole context load by URI, including all pages. Opening Liked Tracks refreshes both the ordered context and `UserData::saved_tracks`. Repeated requests during a load queue one follow-up; a library edit also invalidates the active result. Check task ownership before publishing to memory, then write the best-effort startup cache in the background.
 
 ### Feature flags
 

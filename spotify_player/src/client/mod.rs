@@ -224,29 +224,26 @@ impl AppClient {
 
         let session = self.auth_config.session();
         let creds = auth::get_creds(&self.auth_config, reauth, true).context("get credentials")?;
-        let retired_device_id = self.spotify.set_session(session.clone()).await;
 
-        #[allow(unused_mut)]
-        let mut connected = false;
-
-        #[cfg(feature = "streaming")]
-        if let Some(state) = state {
-            if state.is_streaming_enabled() {
-                self.new_streaming_connection(state.clone(), session.clone(), creds.clone())
+        let streaming = match state {
+            #[cfg(feature = "streaming")]
+            Some(state) if state.is_streaming_enabled() => {
+                self.new_streaming_connection(state.clone(), session.clone(), creds)
                     .await
                     .context("new streaming connection")?;
-                connected = true;
+                true
             }
-        }
+            _ => {
+                session
+                    .connect(creds, true)
+                    .await
+                    .context("connect to a session")?;
+                false
+            }
+        };
 
-        if !connected {
-            // if session is not connected (triggered by `new_streaming_connection`), connect to the session
-            session
-                .connect(creds, true)
-                .await
-                .context("connect to a session")?;
-        }
-
+        // Keep the invalid session visible to the watcher until a replacement connects.
+        let retired_device_id = self.spotify.set_session(session).await;
         tracing::info!("Used a new session for Spotify client.");
 
         if let Err(err) = self.refresh_token().await {
@@ -255,8 +252,8 @@ impl AppClient {
 
         Ok(PlaybackInit {
             resume: was_playing,
-            retired_device_id: retired_device_id.filter(|_| connected),
-            streaming: connected,
+            retired_device_id: retired_device_id.filter(|_| streaming),
+            streaming,
         })
     }
 

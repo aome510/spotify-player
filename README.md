@@ -569,7 +569,7 @@ See [configuration documentation](https://github.com/aome510/spotify-player/blob
 
 By default, cache files are stored in `$HOME/.cache/spotify-player` (logs, credentials, audio cache, etc.). Change this with `-C <FOLDER_PATH>` or `--cache-folder <FOLDER_PATH>`.
 
-The app uses cached library data to speed up startup. It may show older data until the next successful refresh from Spotify. A failed cache write does not prevent the app from showing refreshed data.
+The app uses cached library data to speed up startup. It may show older data until the next successful refresh from Spotify. The app displays refreshed data without waiting for the cache to be written to disk.
 
 ### Logging
 
