@@ -19,13 +19,20 @@ where
     })
 }
 
-#[allow(dead_code)]
 pub fn get_track_album_image_url(track: &rspotify::model::FullTrack) -> Option<&str> {
-    if track.album.images.is_empty() {
-        None
-    } else {
-        Some(&track.album.images[0].url)
-    }
+    album_image_url(&track.album.images)
+}
+
+fn album_image_url(images: &[rspotify::model::Image]) -> Option<&str> {
+    // Spotify can list video frames before the cover. Keep Spotify's order within each group.
+    images
+        .iter()
+        .min_by_key(|image| match (image.width, image.height) {
+            (Some(w), Some(h)) if w == h && w > 0 => 0,
+            (None | Some(0), _) | (_, None | Some(0)) => 1,
+            _ => 2,
+        })
+        .map(|image| image.url.as_str())
 }
 
 #[allow(dead_code)]
@@ -94,4 +101,41 @@ pub fn filtered_items_from_query<'a, T: std::fmt::Display>(
             }
         })
         .collect::<Vec<_>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::album_image_url;
+    use rspotify::model::Image;
+
+    fn image(url: &str, width: Option<u32>, height: Option<u32>) -> Image {
+        Image {
+            url: url.to_owned(),
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn prefers_first_square_cover_over_video_frames_and_unknown_sizes() {
+        let images = [
+            image("frame", Some(1280), Some(720)),
+            image("unknown", None, None),
+            image("cover", Some(640), Some(640)),
+            image("thumbnail", Some(64), Some(64)),
+        ];
+        assert_eq!(album_image_url(&images), Some("cover"));
+    }
+
+    #[test]
+    fn falls_back_to_unknown_size_then_first_available_image() {
+        let images = [
+            image("frame", Some(1280), Some(720)),
+            image("smaller-frame", Some(640), Some(360)),
+            image("unknown", Some(640), None),
+        ];
+        assert_eq!(album_image_url(&images), Some("unknown"));
+        assert_eq!(album_image_url(&images[..2]), Some("frame"));
+        assert_eq!(album_image_url(&[]), None);
+    }
 }

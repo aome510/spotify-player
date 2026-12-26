@@ -89,6 +89,7 @@ spotify_player -o device.volume=80 -o theme=dracula
 - `enable_streaming` accepts `Always`, `Never`, or `DaemonOnly`. For backward compatibility, `true`/`false` are also accepted.
 - `border_type`, `progress_bar_type`, and `progress_bar_position` accept only the values listed in the table above.
 - `explicit_icon` can be set to any Unicode character or an empty string to disable explicit markers.
+- The playback window, cover cache, notifications and media controls use the first square image from the current release. If none is available, they prefer an image with unknown dimensions, then the first available image.
 - `cover_img_length = 0` (the default) auto-derives the cover's column count from the terminal's cell aspect ratio. Set a non-zero `cover_img_length` to size the box manually.
 
 #### Media control
