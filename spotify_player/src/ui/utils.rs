@@ -2,6 +2,7 @@ use super::{
     config, Block, BorderType, Borders, Frame, List, ListItem, ListState, Rect, Span, Style, Table,
     TableState,
 };
+use std::ops::Range;
 use unicode_bidi::BidiInfo;
 
 /// Construct and render a block.
@@ -123,6 +124,25 @@ fn adjust_table_state(state: &mut TableState, len: usize) {
     }
 }
 
+/// Get the range of rows that are visible when rendering a table of single-line rows
+/// with a single-line header inside `rect`.
+///
+/// Building a row's content is expensive, so callers should only do it for rows in this range.
+/// Rows outside of it still need a (blank) placeholder to keep the row indices valid.
+pub fn visible_table_rows(state: &mut TableState, len: usize, rect: Rect) -> Range<usize> {
+    adjust_table_state(state, len);
+
+    let height = usize::from(rect.height.saturating_sub(1));
+    let selected = state.selected().unwrap_or_default();
+    // must match how `Table` scrolls to keep the selected row visible
+    let start = state
+        .offset()
+        .min(selected)
+        .max((selected + 1).saturating_sub(height));
+
+    start..(start + height).min(len)
+}
+
 pub fn render_table_window(
     frame: &mut Frame,
     widget: Table,
@@ -175,4 +195,55 @@ pub fn format_genres(genres: &[String], genre_num: u8) -> String {
     }
 
     genre_str
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, buffer::Buffer, layout::Constraint, widgets::Row};
+
+    fn render(
+        len: usize,
+        height: u16,
+        mut state: TableState,
+        only_visible: bool,
+    ) -> (Buffer, TableState) {
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(10, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                let rect = frame.area();
+                let visible_rows = visible_table_rows(&mut state, len, rect);
+                let rows = (0..len).map(|i| {
+                    if only_visible && !visible_rows.contains(&i) {
+                        Row::new([""])
+                    } else {
+                        Row::new([i.to_string()])
+                    }
+                });
+                let table = Table::new(rows, [Constraint::Fill(1)]).header(Row::new(["#"]));
+                render_table_window(frame, table, rect, len, &mut state);
+            })
+            .unwrap();
+        (terminal.backend().buffer().clone(), state)
+    }
+
+    #[test]
+    fn rendering_only_visible_rows_matches_rendering_all_rows() {
+        for len in [0, 1, 5, 30] {
+            for height in [1, 2, 6, 40] {
+                for offset in [0, 3, 12, 29, 50] {
+                    for selected in [None, Some(0), Some(4), Some(15), Some(29), Some(50)] {
+                        let state = TableState::new()
+                            .with_offset(offset)
+                            .with_selected(selected);
+                        assert_eq!(
+                            render(len, height, state, true),
+                            render(len, height, state, false),
+                            "len={len}, height={height}, offset={offset}, selected={selected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

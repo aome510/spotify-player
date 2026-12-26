@@ -15,8 +15,8 @@ use super::{
     config, utils, utils::construct_and_render_block, Album, Alignment, Artist, ArtistFocusState,
     Borders, BrowsePageUIState, Cell, Constraint, Context, ContextPageUIState, DataReadGuard,
     Frame, Id, Layout, LibraryFocusState, MutableWindowState, Orientation, PageState, Paragraph,
-    PlaylistFolderItem, Rect, Row, SearchFocusState, SharedState, Style, Table, Text, Track,
-    UIStateGuard,
+    PlaylistFolderItem, Rect, Row, SearchFocusState, SharedState, Style, Table, TableState, Text,
+    Track, UIStateGuard,
 };
 use crate::state::BidiDisplay;
 use crate::ui::utils::to_bidi_string;
@@ -1114,10 +1114,18 @@ fn render_track_table(
     };
 
     let n_tracks = tracks.len();
+    let Some(table_state) = track_table_state(ui, is_artist_liked_songs) else {
+        return;
+    };
+    let visible_rows = utils::visible_table_rows(table_state, n_tracks, rect);
     let rows = tracks
         .into_iter()
         .enumerate()
         .map(|(id, t)| {
+            if !visible_rows.contains(&id) {
+                return Row::new([""]);
+            }
+
             let track_no = match selected_index {
                 Some(sel_idx) => {
                     if id == sel_idx {
@@ -1213,31 +1221,42 @@ fn render_track_table(
     .column_spacing(2)
     .row_highlight_style(ui.theme.selection(is_active));
 
-    if let PageState::Context {
+    if let Some(table_state) = track_table_state(ui, is_artist_liked_songs) {
+        utils::render_table_window(frame, track_table, rect, n_tracks, table_state);
+    }
+}
+
+/// Get the state of the track table displayed in the current context page
+fn track_table_state<'a>(
+    ui: &'a mut UIStateGuard,
+    is_artist_liked_songs: bool,
+) -> Option<&'a mut TableState> {
+    let PageState::Context {
         state: Some(state), ..
     } = ui.current_page_mut()
-    {
-        let playable_table_state = match state {
-            ContextPageUIState::Artist {
-                top_track_table,
-                liked_track_table,
-                ..
-            } => {
-                if is_artist_liked_songs {
-                    liked_track_table
-                } else {
-                    top_track_table
-                }
+    else {
+        return None;
+    };
+
+    Some(match state {
+        ContextPageUIState::Artist {
+            top_track_table,
+            liked_track_table,
+            ..
+        } => {
+            if is_artist_liked_songs {
+                liked_track_table
+            } else {
+                top_track_table
             }
-            ContextPageUIState::Playlist { track_table }
-            | ContextPageUIState::Album { track_table }
-            | ContextPageUIState::Tracks { track_table } => track_table,
-            ContextPageUIState::Show { .. } => {
-                unreachable!("show's episode table should be handled by render_episode_table")
-            }
-        };
-        utils::render_table_window(frame, track_table, rect, n_tracks, playable_table_state);
-    }
+        }
+        ContextPageUIState::Playlist { track_table }
+        | ContextPageUIState::Album { track_table }
+        | ContextPageUIState::Tracks { track_table } => track_table,
+        ContextPageUIState::Show { .. } => {
+            unreachable!("show's episode table should be handled by render_episode_table")
+        }
+    })
 }
 
 fn render_episode_table(
@@ -1271,10 +1290,22 @@ fn render_episode_table(
     };
 
     let n_episodes = episodes.len();
+    let PageState::Context {
+        state: Some(ContextPageUIState::Show { episode_table }),
+        ..
+    } = ui.current_page_mut()
+    else {
+        return;
+    };
+    let visible_rows = utils::visible_table_rows(episode_table, n_episodes, rect);
     let rows = episodes
         .into_iter()
         .enumerate()
         .map(|(id, e)| {
+            if !visible_rows.contains(&id) {
+                return Row::new([""]);
+            }
+
             let index_str = match selected_index {
                 Some(sel_idx) => {
                     if id == sel_idx {
