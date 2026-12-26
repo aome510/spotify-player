@@ -14,6 +14,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "string"] }
 config_parser2 = "0.1.7"
 crossterm = "0.29.0"
+derive_more = { version = "2.1.1", features = ["debug"] }
 dirs-next = "2.0.0"
 # Fork of librespot: https://github.com/aome510/librespot/tree/spotify-player
 librespot-connect = { package = "spotify-player-librespot-connect", version = "0.8.1", optional = true }
@@ -60,7 +61,6 @@ regex = "1.13.2"
 daemonize = { version = "0.5.0", optional = true }
 rustfft = { version = "6", optional = true }
 ttl_cache = "0.5.1"
-tempfile = "3.27.0"
 clap_complete = "4.6.12"
 which = "8.0.7"
 fuzzy-matcher = { version = "0.3.7", optional = true }
@@ -70,6 +70,7 @@ futures = "0.3.34"
 ratatui-image = { version = "12.0.0", optional = true, default-features = false, features = ["crossterm"] }
 
 [dev-dependencies]
+tempfile = "3.27.0"
 wiremock = "0.6.5"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies.winit]

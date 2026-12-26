@@ -1,8 +1,7 @@
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 
 use crate::state::{
-    AlbumId, Category, ContextId, Item, ItemId, PlayableId, Playback, PlaylistId, State, TrackId,
-    UserId,
+    AlbumId, Category, ContextId, Item, ItemId, PlayableId, Playback, PlaylistId, TrackId, UserId,
 };
 
 #[derive(Clone, Debug)]
@@ -24,7 +23,7 @@ pub enum PlayerRequest {
     StartPlayback(Playback, Option<bool>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, derive_more::Debug)]
 /// A request to the client
 pub enum ClientRequest {
     GetCurrentUser,
@@ -54,6 +53,7 @@ pub enum ClientRequest {
     Player(PlayerRequest),
     Connect {
         device_id: String,
+        #[debug(skip)]
         reply: flume::Sender<Result<()>>,
     },
     InitializePlayback(super::PlaybackInit),
@@ -68,32 +68,4 @@ pub enum ClientRequest {
         collab: bool,
         desc: String,
     },
-}
-
-impl ClientRequest {
-    /// Check availability now, but leave relative values for FIFO execution.
-    pub fn player(state: &State, command: PlayerRequest) -> Result<Self> {
-        match command {
-            PlayerRequest::ChangeVolume(_) | PlayerRequest::Volume(_) => {
-                state
-                    .player
-                    .read()
-                    .playback
-                    .as_ref()
-                    .and_then(|p| p.device.volume_percent)
-                    .context("playback has no volume")?;
-            }
-            PlayerRequest::SeekBy(_) => {
-                state
-                    .player
-                    .read()
-                    .playback
-                    .as_ref()
-                    .and_then(|p| p.progress)
-                    .context("playback has no progress")?;
-            }
-            _ => {}
-        }
-        Ok(Self::Player(command))
-    }
 }

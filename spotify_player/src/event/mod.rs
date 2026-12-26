@@ -59,19 +59,6 @@ pub fn start_event_handler(state: &SharedState, client_pub: &flume::Sender<Clien
     }
 }
 
-fn send_relative(
-    state: &SharedState,
-    client_pub: &flume::Sender<ClientRequest>,
-    action: PlayerRequest,
-) -> Result<()> {
-    // Missing playback metadata is expected; a disconnected request channel is not.
-    match ClientRequest::player(state, action) {
-        Ok(request) => client_pub.send(request)?,
-        Err(err) => tracing::debug!("Skipping unavailable playback control: {err:#}"),
-    }
-    Ok(())
-}
-
 // Handle a terminal mouse event
 fn handle_mouse_event(
     event: crossterm::event::MouseEvent,
@@ -86,10 +73,10 @@ fn handle_mouse_event(
 
     match event.kind {
         crossterm::event::MouseEventKind::ScrollUp if enable_scroll => {
-            send_relative(state, client_pub, PlayerRequest::ChangeVolume(step))?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::ChangeVolume(step)))?;
         }
         crossterm::event::MouseEventKind::ScrollDown if enable_scroll => {
-            send_relative(state, client_pub, PlayerRequest::ChangeVolume(-step))?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::ChangeVolume(-step)))?;
         }
         // a left click event
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
@@ -115,47 +102,6 @@ fn handle_mouse_event(
         _ => {}
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn unavailable_mouse_controls_skip_requests_but_report_send_failures() {
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    config::init_test_config();
-    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
-    let (tx, rx) = flume::unbounded();
-    state.ui.lock().playback_progress_bar_rect = ratatui::layout::Rect::new(0, 0, 10, 1);
-    let click = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 5,
-        row: 0,
-        modifiers: KeyModifiers::NONE,
-    };
-    handle_mouse_event(click, &tx, &state).unwrap();
-    let mut playback = crate::client::tests::local_playback();
-    playback.device.volume_percent = None;
-    state.player.write().apply_playback(Some(playback));
-    send_relative(&state, &tx, PlayerRequest::ChangeVolume(5)).unwrap();
-    assert!(rx.is_empty());
-    drop(rx);
-    assert!(handle_mouse_event(click, &tx, &state).is_err());
-}
-
-#[cfg(test)]
-#[test]
-fn unavailable_relative_controls_consume_the_key_sequence_and_count() {
-    config::init_test_config();
-    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
-    let (tx, rx) = flume::unbounded();
-    for key in ['>', '<', '+', '-'] {
-        for c in ['5', key] {
-            handle_key_event(KeyCode::Char(c).into(), &tx, &state).unwrap();
-        }
-        let ui = state.ui.lock();
-        assert_eq!(ui.count_prefix, None);
-        assert!(ui.input_key_sequence.keys.is_empty());
-    }
-    assert!(rx.is_empty());
 }
 
 // Handle a terminal key pressed event
@@ -638,7 +584,7 @@ fn handle_global_command(
             client_pub.send(ClientRequest::Player(PlayerRequest::Shuffle))?;
         }
         Command::VolumeChange { offset } => {
-            send_relative(state, client_pub, PlayerRequest::ChangeVolume(offset))?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::ChangeVolume(offset)))?;
         }
         Command::Mute => {
             client_pub.send(ClientRequest::Player(PlayerRequest::ToggleMute))?;
@@ -655,7 +601,7 @@ fn handle_global_command(
             if matches!(command, Command::SeekBackward { .. }) {
                 delta = -delta;
             }
-            send_relative(state, client_pub, PlayerRequest::SeekBy(delta))?;
+            client_pub.send(ClientRequest::Player(PlayerRequest::SeekBy(delta)))?;
         }
         Command::OpenCommandHelp => {
             ui.new_page(PageState::CommandHelp { scroll_offset: 0 });
@@ -931,4 +877,55 @@ fn handle_global_command(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn mouse_seek_requires_duration_and_reports_send_failures() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    config::init_test_config();
+    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+    let (tx, rx) = flume::unbounded();
+    state.ui.lock().playback_progress_bar_rect = ratatui::layout::Rect::new(0, 0, 10, 1);
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 5,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(click, &tx, &state).unwrap();
+    assert!(rx.is_empty());
+    let playback = crate::client::tests::local_playback();
+    state.player.write().apply_playback(Some(playback));
+    drop(rx);
+    assert!(handle_mouse_event(click, &tx, &state).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn relative_controls_queue_without_playback_and_consume_the_key_sequence_and_count() {
+    config::init_test_config();
+    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+    let (tx, rx) = flume::unbounded();
+    for key in ['>', '<', '+', '-'] {
+        for c in ['5', key] {
+            handle_key_event(KeyCode::Char(c).into(), &tx, &state).unwrap();
+        }
+        let ui = state.ui.lock();
+        assert_eq!(ui.count_prefix, None);
+        assert!(ui.input_key_sequence.keys.is_empty());
+    }
+    for seconds in [25, -25] {
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::Player(PlayerRequest::SeekBy(delta))
+                if delta == chrono::Duration::seconds(seconds)
+        ));
+    }
+    for offset in [5, -5] {
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::Player(PlayerRequest::ChangeVolume(value)) if value == offset
+        ));
+    }
 }

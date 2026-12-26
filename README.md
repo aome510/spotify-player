@@ -22,6 +22,7 @@
   - [Fuzzy search](#fuzzy-search)
   - [CLI commands](#cli-commands)
 - [Commands](#commands)
+  - [Playback commands and refreshes](#playback-commands-and-refreshes)
 - [Configurations](#configurations)
 - [Caches](#caches)
   - [Logging](#logging)
@@ -247,7 +248,7 @@ The ncspot client ID remains available as a fallback because it is registered in
 
 When a custom `client_id` is configured, `spotify-player` sends most Web API requests through that client first. If Spotify returns a `4xx` response, `spotify-player` retries the request once through ncspot, except for `404 Not Found` responses from `/me/player` and its subpaths. These can indicate an inactive device, so `spotify-player` handles them directly. Successful requests and failures outside the `4xx` range do not trigger fallback.
 
-The dispatcher coalesces duplicate context loads and playback refreshes. The custom client uses no request middleware. The ncspot client stores `Retry-After` durations and retries rate-limited GET requests up to two times by default; mutation requests are never delayed or retried by the middleware. Configure the ncspot retry count with `api_rate_limit_retries`; see the [configuration documentation](https://github.com/aome510/spotify-player/blob/master/docs/config.md) for details.
+The dispatcher coalesces duplicate context loads and playback refreshes. When Spotify rate-limits the ncspot client, new GET requests wait for the `Retry-After` period to expire. The client retries rate-limited GET requests up to twice by default. This policy never delays or retries writes and does not apply to the custom client. Configure the ncspot retry count with [`api_rate_limit_retries`](docs/config.md#general).
 
 ### Using a custom client ID
 
@@ -268,6 +269,8 @@ Control Spotify remotely with [Spotify Connect](https://support.spotify.com/us/a
 Stream music directly from the terminal. The streaming feature is enabled by default and uses the `rodio-backend` audio backend unless otherwise specified.
 
 The app uses [librespot](https://github.com/librespot-org/librespot) to create an integrated Spotify client, registering a `spotify-player` device accessible via Spotify Connect.
+
+Use [`player_event_hook_command`](docs/config.md#player-event-hook-command) to run a script on playback events. When the integrated player's volume changes, the script receives `VolumeChanged` and the new volume as a percentage (`0` to `100`).
 
 #### Audio backend
 
@@ -408,7 +411,7 @@ To enable [fuzzy search](https://en.wikipedia.org/wiki/Approximate_string_matchi
 `spotify_player` provides several CLI commands for interacting with Spotify:
 
 - `get`: Get Spotify data (playlist/album/artist data, user's data, etc)
-- `playback`: Interact with the playback (start a playback, play-pause, next, etc)
+- `playback`: Interact with playback (start, play-pause, next, etc). When the app is running, the CLI rejects volume changes or seeks if the app doesn't know the current volume or position, respectively.
 - `search`: Search spotify
 - `connect`: Connect to a Spotify device
 - `like`: Like currently playing track
@@ -440,10 +443,7 @@ Press `?` or `C-h` to open the shortcut help page (default for `OpenCommandHelp`
 **Tips**:
 
 - Use the `Search` command to search in the shortcut help page and other pages.
-- The running app executes playback commands in order, including commands from the CLI and media keys. Relative volume changes and seeks use the result of the preceding command. After starting or skipping a track or switching devices, the app waits one second and reads Spotify's new playback state before continuing. Otherwise it syncs once, one second after the last command finishes.
-- If a playback start or its follow-up shuffle fails, the app keeps showing the last known playback until the refresh, unless Spotify reports the active device is missing.
-- `RefreshPlayback` requests playback status immediately when idle. If a command or refresh is already in progress or a refresh is scheduled, `r` shares that sync instead of starting another request.
-- If the integrated player reports changes (including volume) while a refresh is scheduled or in progress, the app reads playback once more a second after that refresh finishes.
+- If the playback display looks out of date, press `r` to [refresh playback](#playback-commands-and-refreshes).
 - `RestartIntegratedClient` is useful for switching audio devices without restarting the app.
 
 List of supported commands:
@@ -514,6 +514,17 @@ List of supported commands:
 
 To add or modify shortcuts, see the [keymaps section](https://github.com/aome510/spotify-player/blob/master/docs/config.md#keymaps).
 
+### Playback commands and refreshes
+
+The running app executes playback commands in order, including those from the CLI and media keys. The TUI queues relative volume changes and seeks even when the current volume or position is unknown. It uses the value available when the command runs, so a seek after a skip applies to the new track.
+
+- After starting or skipping a track or switching devices, the app waits one second and refreshes playback from Spotify before running the next command. Otherwise, it refreshes once, one second after the last command finishes.
+- If starting playback or setting shuffle immediately afterward fails, the app shows the last known playback until the refresh, unless Spotify reports that the active device is missing.
+- Manual (`r`, `RefreshPlayback`) and periodic refreshes run immediately when idle. If a command or refresh is in progress or a refresh is scheduled, they share the next or ongoing refresh.
+- Changes reported by the integrated player, including volume changes, trigger a refresh after one second. Changes during the delay or refresh trigger one follow-up a second after that refresh finishes, without postponing it.
+
+Spotify can still report the previous track, device, or settings after acknowledging a change. If the display is still out of date after a refresh, press `r` again.
+
 ### Actions
 
 Not all actions are available for every Spotify item. To see available actions, use `ShowActionsOnCurrentTrack` or `ShowActionsOnSelectedItem`, then press enter to trigger the action. Some actions may not appear in the popup but can be bound to shortcuts.
@@ -557,6 +568,8 @@ See [configuration documentation](https://github.com/aome510/spotify-player/blob
 ## Caches
 
 By default, cache files are stored in `$HOME/.cache/spotify-player` (logs, credentials, audio cache, etc.). Change this with `-C <FOLDER_PATH>` or `--cache-folder <FOLDER_PATH>`.
+
+The app uses cached library data to speed up startup. It may show older data until the next successful refresh from Spotify. A failed cache write does not prevent the app from showing refreshed data.
 
 ### Logging
 

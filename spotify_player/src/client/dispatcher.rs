@@ -13,8 +13,8 @@ use tracing::{Instrument, Span};
 
 use super::{handlers, AppClient, ClientRequest, ClientResponse, PlaylistChange};
 use crate::state::{
-    store_data_into_file_cache, ContextId, ContextPageType, FileCacheKey, Item, ItemId,
-    MemoryCaches, PageState, PlaylistFolderItem, SharedState, TTL_CACHE_DURATION,
+    store_data_into_file_cache, Context, ContextId, ContextPageType, FileCacheKey, Item, ItemId,
+    MemoryCaches, PageState, PlaylistFolderItem, SharedState, Track, TTL_CACHE_DURATION,
     USER_LIKED_TRACKS_ID, USER_LIKED_TRACKS_URI,
 };
 
@@ -60,9 +60,56 @@ impl PlaybackTask {
 }
 
 struct CompletedRequest {
-    response: ClientResponse,
+    output: TaskOutput,
     started: Instant,
     span: Span,
+}
+
+enum TaskOutput {
+    Client(ClientResponse),
+    CachedPlaylists(Vec<PlaylistFolderItem>),
+    LikedTracks {
+        context: Box<Context>,
+        by_uri: HashMap<String, Track>,
+    },
+}
+
+fn cache_library(key: FileCacheKey, items: &impl serde::Serialize) {
+    if let Err(err) =
+        store_data_into_file_cache(key, &crate::config::get_config().cache_folder, items)
+    {
+        tracing::warn!("Failed to cache {key:?}: {err:#}");
+    }
+}
+
+async fn prepare_response(response: ClientResponse) -> Result<TaskOutput> {
+    use ClientResponse as Response;
+    let task = match response {
+        Response::UserFollowedArtists(artists) => tokio::task::spawn_blocking(move || {
+            cache_library(FileCacheKey::FollowedArtists, &artists);
+            Ok(TaskOutput::Client(Response::UserFollowedArtists(artists)))
+        }),
+        Response::UserSavedAlbums(albums) => tokio::task::spawn_blocking(move || {
+            cache_library(FileCacheKey::SavedAlbums, &albums);
+            Ok(TaskOutput::Client(Response::UserSavedAlbums(albums)))
+        }),
+        Response::UserSavedShows(shows) => tokio::task::spawn_blocking(move || {
+            cache_library(FileCacheKey::SavedShows, &shows);
+            Ok(TaskOutput::Client(Response::UserSavedShows(shows)))
+        }),
+        Response::Context { uri, context } if uri == USER_LIKED_TRACKS_URI => {
+            tokio::task::spawn_blocking(move || {
+                let Context::Tracks { tracks, .. } = context.as_ref() else {
+                    anyhow::bail!("expected a tracks context for liked tracks");
+                };
+                let by_uri = tracks.iter().map(|t| (t.id.uri(), t.clone())).collect();
+                cache_library(FileCacheKey::SavedTracks, &by_uri);
+                Ok(TaskOutput::LikedTracks { context, by_uri })
+            })
+        }
+        other => return Ok(TaskOutput::Client(other)),
+    };
+    task.await?
 }
 
 #[derive(PartialEq, Eq)]
@@ -180,6 +227,14 @@ impl<'a> RequestDispatcher<'a> {
         }
     }
 
+    fn finish_context_task(&mut self, uri: &str, id: Id) -> bool {
+        if self.contexts.get(uri) != Some(&id) {
+            return false;
+        }
+        self.contexts.remove(uri);
+        uri != USER_LIKED_TRACKS_URI || self.liked_refresh != LikedRefresh::Invalidated
+    }
+
     fn dispatch(&mut self, request: ClientRequest) {
         let data = &self.state.data;
         match &request {
@@ -260,7 +315,7 @@ impl<'a> RequestDispatcher<'a> {
             .spawn(async move {
                 let response = operation.instrument(span.clone()).await?;
                 Ok(CompletedRequest {
-                    response,
+                    output: prepare_response(response).await?,
                     started,
                     span,
                 })
@@ -327,11 +382,12 @@ impl<'a> RequestDispatcher<'a> {
 
     fn apply(&mut self, id: Id, completed: CompletedRequest) -> Result<()> {
         use ClientResponse as Response;
+        use TaskOutput::Client;
         let _entered = completed.span.enter();
         let state = self.state;
-        match completed.response {
-            Response::Done => {}
-            Response::CurrentPlayback(playback) => {
+        match completed.output {
+            Client(Response::Done) => {}
+            Client(Response::CurrentPlayback(playback)) => {
                 if !matches!(self.playback, PlaybackTask::Reading(owner, _) if owner == id) {
                     return Ok(());
                 }
@@ -350,34 +406,37 @@ impl<'a> RequestDispatcher<'a> {
                     return Ok(());
                 }
             }
-            Response::PlayerUpdated(update) => {
+            Client(Response::PlayerUpdated(update)) => {
                 state.player.write().apply_player_update(update);
             }
-            Response::PlaybackInvalidated(result) => {
+            Client(Response::PlaybackInvalidated(result)) => {
                 // A failed start or follow-up shuffle doesn't mean playback stopped.
                 self.schedule_refresh(Refresh::Required);
                 result?;
             }
-            Response::PlaybackNotFound(error) => {
+            Client(Response::PlaybackNotFound(error)) => {
                 state.player.write().apply_playback(None);
                 self.schedule_refresh(Refresh::Required);
                 return Err(error);
             }
-            Response::CurrentUser(user) => state.data.write().user_data.user = Some(*user),
-            Response::Devices(devices) => state.player.write().devices = devices,
-            Response::CurrentUserQueue(queue) => state.player.write().queue = Some(*queue),
-            Response::BrowseCategories(categories) => {
+            Client(Response::CurrentUser(user)) => state.data.write().user_data.user = Some(*user),
+            Client(Response::Devices(devices)) => state.player.write().devices = devices,
+            Client(Response::CurrentUserQueue(queue)) => state.player.write().queue = Some(*queue),
+            Client(Response::BrowseCategories(categories)) => {
                 state.data.write().browse.categories = Some(categories);
             }
-            Response::BrowseCategoryPlaylists(id, playlists) => {
+            Client(Response::BrowseCategoryPlaylists {
+                category_id,
+                playlists,
+            }) => {
                 state
                     .data
                     .write()
                     .browse
                     .category_playlists
-                    .insert(id, playlists);
+                    .insert(category_id, playlists);
             }
-            Response::UserPlaylists(playlists) => {
+            Client(Response::UserPlaylists(playlists)) => {
                 let node = state.data.read().user_data.playlist_folder_node.clone();
                 let span = completed.span.clone();
                 self.tasks.spawn_blocking(move || {
@@ -389,93 +448,91 @@ impl<'a> RequestDispatcher<'a> {
                             .map(PlaylistFolderItem::Playlist)
                             .collect()
                     };
-                    store_data_into_file_cache(
-                        FileCacheKey::Playlists,
-                        &crate::config::get_config().cache_folder,
-                        &playlists,
-                    )
-                    .context("store user's playlists into the cache folder")?;
+                    cache_library(FileCacheKey::Playlists, &playlists);
                     Ok(CompletedRequest {
-                        response: Response::CachedPlaylists(playlists),
+                        output: TaskOutput::CachedPlaylists(playlists),
                         started: completed.started,
                         span,
                     })
                 });
                 return Ok(());
             }
-            Response::CachedPlaylists(playlists) => {
+            TaskOutput::CachedPlaylists(playlists) => {
                 state.data.write().user_data.playlists = playlists;
             }
-            Response::UserSavedAlbums(albums) => state.data.write().user_data.saved_albums = albums,
-            Response::UserSavedShows(shows) => state.data.write().user_data.saved_shows = shows,
-            Response::UserFollowedArtists(artists) => {
+            Client(Response::UserSavedAlbums(albums)) => {
+                state.data.write().user_data.saved_albums = albums;
+            }
+            Client(Response::UserSavedShows(shows)) => {
+                state.data.write().user_data.saved_shows = shows;
+            }
+            Client(Response::UserFollowedArtists(artists)) => {
                 state.data.write().user_data.followed_artists = artists;
             }
-            Response::Lyrics(uri, lyrics) => {
+            Client(Response::Lyrics { track_uri, lyrics }) => {
                 state
                     .data
                     .write()
                     .caches
                     .lyrics
-                    .insert(uri, lyrics, *TTL_CACHE_DURATION);
+                    .insert(track_uri, lyrics, *TTL_CACHE_DURATION);
             }
-            Response::Search(query, result) => match result {
+            Client(Response::Search { query, result }) => match result {
                 Ok(results) => state.data.write().caches.complete_search(query, results),
                 Err(err) => {
                     state.data.write().caches.fail_search(query);
                     return Err(err);
                 }
             },
-            Response::Context {
-                uri,
-                context,
-                saved_tracks,
-            } => {
-                if self.contexts.get(&uri) != Some(&id) {
+            Client(Response::Context { uri, context }) => {
+                if !self.finish_context_task(&uri, id) {
                     return Ok(());
                 }
-                self.contexts.remove(&uri);
-                let saved_tracks = if let Some((tracks, file)) = saved_tracks {
-                    if self.liked_refresh == LikedRefresh::Invalidated {
-                        return Ok(());
-                    }
-                    file.persist(
-                        FileCacheKey::SavedTracks.path(&crate::config::get_config().cache_folder),
-                    )
-                    .context("store user's saved tracks into the cache folder")?;
-                    Some(tracks)
-                } else {
-                    None
-                };
-                let mut data = state.data.write();
-                if let Some(tracks) = saved_tracks {
-                    data.user_data.saved_tracks = tracks;
-                }
-                data.caches
+                state
+                    .data
+                    .write()
+                    .caches
                     .context
                     .insert(uri, *context, *TTL_CACHE_DURATION);
             }
-            Response::PlaylistUpdated(uri, change) => {
-                self.contexts.remove(&uri);
+            TaskOutput::LikedTracks { context, by_uri } => {
+                if !self.finish_context_task(USER_LIKED_TRACKS_URI, id) {
+                    return Ok(());
+                }
+                let mut data = state.data.write();
+                data.user_data.saved_tracks = by_uri;
+                data.caches.context.insert(
+                    USER_LIKED_TRACKS_URI.to_owned(),
+                    *context,
+                    *TTL_CACHE_DURATION,
+                );
+            }
+            Client(Response::PlaylistUpdated {
+                playlist_uri,
+                change,
+            }) => {
+                self.contexts.remove(&playlist_uri);
                 let mut data = state.data.write();
                 match change {
                     PlaylistChange::Invalidate(result) => {
-                        data.caches.context.remove(&uri);
+                        data.caches.context.remove(&playlist_uri);
                         result?;
                     }
-                    PlaylistChange::Removed(track) => data.remove_playlist_track(&uri, &track),
+                    PlaylistChange::Removed(track) => {
+                        data.remove_playlist_track(&playlist_uri, &track);
+                    }
                     PlaylistChange::Reordered { from, to, length } => {
-                        data.reorder_playlist(&uri, from, to, length);
+                        data.reorder_playlist(&playlist_uri, from, to, length);
                     }
                 }
             }
-            Response::AddedToLibrary(item) => {
+            Client(Response::AddedToLibrary(item)) => {
                 if matches!(*item, Item::Track(_)) {
                     self.invalidate_liked_tracks();
                 }
                 state.data.write().user_data.add(*item);
             }
-            Response::DeletedFromLibrary(item) => {
+            Client(Response::DeletedFromLibrary(item)) => {
                 if matches!(item, ItemId::Track(_)) {
                     self.invalidate_liked_tracks();
                 }
@@ -594,7 +651,7 @@ mod tests {
             PlayerRequest::ChangeVolume(60),
             PlayerRequest::SeekBy(chrono::Duration::seconds(-30)),
         ] {
-            dispatcher.dispatch(ClientRequest::player(&state, action).unwrap());
+            dispatcher.dispatch(ClientRequest::Player(action));
         }
         for (volume, seconds) in [(55, 2), (60, 2), (60, 7), (60, 12), (100, 12), (100, 0)] {
             assert_eq!(dispatcher.tasks.len(), 1);
@@ -661,8 +718,7 @@ mod tests {
 
             let (tx, rx) = flume::unbounded();
             tx.send(ClientRequest::Player(command)).unwrap();
-            tx.send(ClientRequest::player(&state, follow_up).unwrap())
-                .unwrap();
+            tx.send(ClientRequest::Player(follow_up)).unwrap();
             drop(tx);
             RequestDispatcher::new(&client, &state).run(rx).await;
             let requests = server.received_requests().await.unwrap();
@@ -864,8 +920,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         for command in [PlayerRequest::Pause, PlayerRequest::Shuffle] {
-            tx.send(ClientRequest::player(&state, command).unwrap())
-                .unwrap();
+            tx.send(ClientRequest::Player(command)).unwrap();
         }
         let current = || state.player.read().current_playback().unwrap();
         wait_until(&|| !current().is_playing).await;
@@ -940,7 +995,7 @@ mod tests {
         tx.send(ClientRequest::InitializePlayback(
             crate::client::PlaybackInit {
                 resume: false,
-                retired: None,
+                retired_device_id: None,
                 streaming: false,
             },
         ))
@@ -1161,7 +1216,6 @@ mod tests {
             .unwrap();
         dispatcher.finish(old, result).unwrap();
         assert!(state.data.read().user_data.saved_tracks.is_empty());
-        assert!(on_disk().contains_key(&id.uri()));
         // The follow-up must read Spotify again rather than reuse the pre-edit page.
         dispatcher.complete_next().await.unwrap();
         assert!(state.data.read().user_data.saved_tracks.is_empty());

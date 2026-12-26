@@ -96,7 +96,7 @@ flowchart TD
     Owner -->|Yes| Publish["Publish to AppData"]
 ```
 
-The dispatcher deduplicates a whole context load by URI, including all pages. Opening Liked Tracks refreshes both the cached list and `UserData::saved_tracks`. Repeated Liked Tracks requests during a load queue one follow-up; a library edit also invalidates the active result and its staged file.
+The dispatcher deduplicates a whole context load by URI, including all pages. Opening Liked Tracks refreshes both the ordered context and `UserData::saved_tracks`. Repeated requests during a load queue one follow-up; a library edit also invalidates the active result. Library files are best-effort startup caches: write them off the dispatcher loop and check task ownership before publishing to memory.
 
 ### Feature flags
 

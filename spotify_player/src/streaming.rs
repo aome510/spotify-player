@@ -62,6 +62,9 @@ enum PlayerEvent {
     EndOfTrack {
         playable_id: PlayableId<'static>,
     },
+    VolumeChanged {
+        volume_percent: u8,
+    },
 }
 
 impl PlayerEvent {
@@ -89,6 +92,9 @@ impl PlayerEvent {
             ],
             PlayerEvent::EndOfTrack { playable_id } => {
                 vec!["EndOfTrack".to_string(), playable_id.uri()]
+            }
+            PlayerEvent::VolumeChanged { volume_percent } => {
+                vec!["VolumeChanged".to_string(), volume_percent.to_string()]
             }
         }
     }
@@ -132,6 +138,9 @@ impl PlayerEvent {
             }),
             player::PlayerEvent::EndOfTrack { track_id, .. } => Some(PlayerEvent::EndOfTrack {
                 playable_id: spotify_id_to_playable_id(&track_id)?,
+            }),
+            player::PlayerEvent::VolumeChanged { volume } => Some(PlayerEvent::VolumeChanged {
+                volume_percent: (f64::from(volume) * 100.0 / f64::from(u16::MAX)).round() as u8,
             }),
             _ => None,
         })
@@ -234,12 +243,6 @@ pub async fn new_connection(
         async move {
             let mut pause_armed = pause_on_startup;
             while let Some(event) = channel.recv().await {
-                // Volume changes need a Web API sync but aren't player hook events.
-                if matches!(event, player::PlayerEvent::VolumeChanged { .. }) {
-                    state.playback_changed.notify_one();
-                    continue;
-                }
-
                 // Suppress Spotify's auto-resume of the previous session on
                 // startup. The `librespot` connect transfer finalizes the
                 // play state asynchronously, so a single reactive pause is not
@@ -321,4 +324,15 @@ pub async fn new_connection(
     tracing::info!("New streaming connection has been established!");
 
     Ok(spirc)
+}
+
+#[test]
+fn volume_hook_reports_rounded_percentages() {
+    for (volume, percent) in [(0, "0"), (u16::MAX / 2, "50"), (u16::MAX, "100")] {
+        let event =
+            PlayerEvent::from_librespot_player_event(player::PlayerEvent::VolumeChanged { volume })
+                .unwrap()
+                .unwrap();
+        assert_eq!(event.args(), ["VolumeChanged", percent]);
+    }
 }

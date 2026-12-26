@@ -434,21 +434,38 @@ async fn handle_playback_request(
         Command::Previous => PlayerRequest::PreviousTrack,
         Command::Shuffle => PlayerRequest::Shuffle,
         Command::Repeat => PlayerRequest::Repeat,
-        Command::Volume {
-            percent,
-            is_offset: true,
-        } => PlayerRequest::ChangeVolume(i32::from(percent)),
-        Command::Volume {
-            percent,
-            is_offset: false,
-        } => PlayerRequest::Volume(percent.try_into()?),
-        Command::Seek(offset) => PlayerRequest::SeekBy(
-            chrono::Duration::try_milliseconds(offset).context("invalid seek offset")?,
-        ),
+        Command::Volume { percent, is_offset } => {
+            if let Some((state, _)) = app {
+                state
+                    .player
+                    .read()
+                    .playback
+                    .as_ref()
+                    .and_then(|p| p.device.volume_percent)
+                    .context("playback has no volume")?;
+            }
+            if is_offset {
+                PlayerRequest::ChangeVolume(i32::from(percent))
+            } else {
+                PlayerRequest::Volume(percent.try_into()?)
+            }
+        }
+        Command::Seek(offset) => {
+            let delta =
+                chrono::Duration::try_milliseconds(offset).context("invalid seek offset")?;
+            if let Some((state, _)) = app {
+                state
+                    .player
+                    .read()
+                    .playback_progress()
+                    .context("playback has no progress")?;
+            }
+            PlayerRequest::SeekBy(delta)
+        }
     };
 
-    if let Some((state, tx)) = app {
-        tx.send(ClientRequest::player(state, action)?)?;
+    if let Some((_, tx)) = app {
+        tx.send(ClientRequest::Player(action))?;
     } else {
         let playback = client.current_playback2().await?;
         let metadata = playback.as_ref().map(PlaybackMetadata::from_playback);
@@ -991,6 +1008,31 @@ mod tests {
                 .as_deref(),
             Some("local")
         );
+    }
+
+    #[tokio::test]
+    async fn socket_rejects_relative_controls_without_required_playback_metadata() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let (tx, rx) = flume::unbounded();
+        let mut playback = local_playback();
+        playback.progress = None;
+        playback.device.volume_percent = None;
+        state.player.write().apply_playback(Some(playback));
+        for command in [
+            Command::Seek(5000),
+            Command::Volume {
+                percent: 5,
+                is_offset: true,
+            },
+        ] {
+            assert!(
+                handle_playback_request(&client, Some((&state, &tx)), command)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(rx.is_empty());
     }
 
     #[tokio::test]

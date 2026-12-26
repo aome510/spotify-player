@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,11 +10,10 @@ use crate::{auth, config};
 use crate::{
     auth::AuthConfig,
     state::{
-        store_data_into_file_cache, Album, AlbumId, Artist, ArtistId, Category, Context, ContextId,
-        Device, FileCacheKey, Item, ItemId, Playback, PlaybackMetadata, PlaybackUpdate, Playlist,
-        PlaylistId, SearchResults, SharedState, Show, ShowId, Track, TrackId, UserId,
-        TTL_CACHE_DURATION, USER_LIKED_TRACKS_URI, USER_RECENTLY_PLAYED_TRACKS_URI,
-        USER_TOP_TRACKS_URI,
+        Album, AlbumId, Artist, ArtistId, Category, Context, ContextId, Device, Item, ItemId,
+        Playback, PlaybackMetadata, PlaybackUpdate, Playlist, PlaylistId, SearchResults,
+        SharedState, Show, ShowId, Track, TrackId, UserId, TTL_CACHE_DURATION,
+        USER_LIKED_TRACKS_URI, USER_RECENTLY_PLAYED_TRACKS_URI, USER_TOP_TRACKS_URI,
     },
 };
 
@@ -39,13 +38,13 @@ pub use dispatcher::RequestDispatcher;
 pub use handlers::*;
 pub use request::*;
 use response::{ClientResponse, PlaylistChange};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 pub(crate) use spotify::{PkceWebApiClient, WebApiClient};
 
 #[derive(Clone, Debug)]
 pub struct PlaybackInit {
     resume: bool,
-    retired: Option<String>,
+    retired_device_id: Option<String>,
     streaming: bool,
 }
 
@@ -67,15 +66,6 @@ impl Deref for AppClient {
     fn deref(&self) -> &Self::Target {
         &self.api_client
     }
-}
-
-async fn cache_library<T: Serialize + Send + 'static>(key: FileCacheKey, items: T) -> Result<T> {
-    tokio::task::spawn_blocking(move || {
-        store_data_into_file_cache(key, &config::get_config().cache_folder, &items)
-            .with_context(|| format!("store {key:?} in the cache folder"))?;
-        Ok(items)
-    })
-    .await?
 }
 
 /// Build the Spotify Web API client from the configured client ID.
@@ -169,7 +159,7 @@ impl AppClient {
 
     /// Discover existing playback before trying to connect a device on startup or reconnect.
     async fn initialize_playback(&self, init: PlaybackInit) -> Result<ClientResponse> {
-        let retired = init.retired.as_deref();
+        let retired_device_id = init.retired_device_id.as_deref();
         let resume = init.resume;
         for attempt in 1..=3 {
             // Only retries need to wait for Spotify to register the device.
@@ -179,13 +169,16 @@ impl AppClient {
             if let Some(playback) = self
                 .current_playback2()
                 .await?
-                .filter(|p| retired.is_none_or(|id| p.device.id.as_deref() != Some(id)))
+                .filter(|p| retired_device_id.is_none_or(|id| p.device.id.as_deref() != Some(id)))
             {
                 tracing::info!("Playback already exists, skipping device connection.");
                 return Ok(ClientResponse::CurrentPlayback(Some(Box::new(playback))));
             }
 
-            let device_id = match self.find_available_device(init.streaming, retired).await {
+            let device_id = match self
+                .find_available_device(init.streaming, retired_device_id)
+                .await
+            {
                 Ok(Some(id)) => id,
                 Ok(None) => continue,
                 Err(err) => {
@@ -231,7 +224,7 @@ impl AppClient {
 
         let session = self.auth_config.session();
         let creds = auth::get_creds(&self.auth_config, reauth, true).context("get credentials")?;
-        let retired = self.spotify.set_session(session.clone()).await;
+        let retired_device_id = self.spotify.set_session(session.clone()).await;
 
         #[allow(unused_mut)]
         let mut connected = false;
@@ -262,7 +255,7 @@ impl AppClient {
 
         Ok(PlaybackInit {
             resume: was_playing,
-            retired: retired.filter(|_| connected),
+            retired_device_id: retired_device_id.filter(|_| connected),
             streaming: connected,
         })
     }
@@ -523,11 +516,15 @@ impl AppClient {
             }
             ClientRequest::GetBrowseCategoryPlaylists(category) => {
                 let playlists = self.browse_category_playlists(&category.id).await?;
-                Response::BrowseCategoryPlaylists(category.id, playlists)
+                Response::BrowseCategoryPlaylists {
+                    category_id: category.id,
+                    playlists,
+                }
             }
-            ClientRequest::GetLyrics { track_id } => {
-                Response::Lyrics(track_id.uri(), self.lyrics(track_id).await?)
-            }
+            ClientRequest::GetLyrics { track_id } => Response::Lyrics {
+                track_uri: track_id.uri(),
+                lyrics: self.lyrics(track_id).await?,
+            },
             ClientRequest::GetCurrentUser => {
                 Response::CurrentUser(Box::new(self.current_user().await?))
             }
@@ -577,23 +574,18 @@ impl AppClient {
                 Response::UserPlaylists(self.current_user_playlists().await?)
             }
             ClientRequest::GetUserFollowedArtists => {
-                let artists = self.current_user_followed_artists().await?;
-                Response::UserFollowedArtists(
-                    cache_library(FileCacheKey::FollowedArtists, artists).await?,
-                )
+                Response::UserFollowedArtists(self.current_user_followed_artists().await?)
             }
             ClientRequest::GetUserSavedAlbums => {
-                let albums = self.current_user_saved_albums().await?;
-                Response::UserSavedAlbums(cache_library(FileCacheKey::SavedAlbums, albums).await?)
+                Response::UserSavedAlbums(self.current_user_saved_albums().await?)
             }
             ClientRequest::GetUserSavedShows => {
-                let shows = self.current_user_saved_shows().await?;
-                Response::UserSavedShows(cache_library(FileCacheKey::SavedShows, shows).await?)
+                Response::UserSavedShows(self.current_user_saved_shows().await?)
             }
             ClientRequest::GetContext(id) => self.get_context(id).await?,
             ClientRequest::Search(query) => {
                 let result = self.search(&query).await;
-                Response::Search(query, result)
+                Response::Search { query, result }
             }
             ClientRequest::AddPlayableToQueue(playable_id) => {
                 self.add_item_to_queue(playable_id, None).await?;
@@ -670,7 +662,6 @@ impl AppClient {
 
     async fn get_context(&self, id: ContextId) -> Result<ClientResponse> {
         let uri = id.uri();
-        let mut saved_tracks = None;
         let context = match id {
             ContextId::Playlist(id) => self.playlist_context(id).await?,
             ContextId::Album(id) => self.album_context(id).await?,
@@ -685,27 +676,10 @@ impl AppClient {
                     tracks: self.current_user_recently_played_tracks().await?,
                     desc: "User's recently played tracks".to_string(),
                 },
-                USER_LIKED_TRACKS_URI => {
-                    let tracks = self.current_user_saved_tracks().await?;
-                    // Stage the file off the dispatcher; only a current response may publish it.
-                    let (tracks, staged) = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let by_uri = tracks
-                            .iter()
-                            .map(|t| (t.id.uri(), t.clone()))
-                            .collect::<HashMap<_, _>>();
-                        let file =
-                            tempfile::NamedTempFile::new_in(&config::get_config().cache_folder)?;
-                        crate::state::write_file_cache(file.as_file(), &by_uri)?;
-                        Ok((tracks, (by_uri, file)))
-                    })
-                    .await?
-                    .context("stage user's saved tracks in the cache folder")?;
-                    saved_tracks = Some(staged);
-                    Context::Tracks {
-                        tracks,
-                        desc: "User's liked tracks".to_string(),
-                    }
-                }
+                USER_LIKED_TRACKS_URI => Context::Tracks {
+                    tracks: self.current_user_saved_tracks().await?,
+                    desc: "User's liked tracks".to_string(),
+                },
                 u if u.starts_with("radio:") => Context::Tracks {
                     tracks: self.radio_tracks(u["radio:".len()..].to_string()).await?,
                     desc: id.kind,
@@ -716,7 +690,6 @@ impl AppClient {
         Ok(ClientResponse::Context {
             uri,
             context: Box::new(context),
-            saved_tracks,
         })
     }
 
@@ -800,17 +773,17 @@ impl AppClient {
     async fn find_available_device(
         &self,
         streaming: bool,
-        retired: Option<&str>,
+        retired_device_id: Option<&str>,
     ) -> Result<Option<String>> {
         let mut devices = self.available_devices().await?;
-        if let Some(id) = retired {
+        if let Some(id) = retired_device_id {
             devices.retain(|d| d.id.as_deref() != Some(id));
         }
 
         // if there is an active device, return it
         if let Some(d) = devices.iter().find(|d| d.is_active) {
             #[cfg(feature = "streaming")]
-            if retired.is_some() && d.id != self.spotify.session_device_id().await {
+            if retired_device_id.is_some() && d.id != self.spotify.session_device_id().await {
                 // The devices endpoint may see remote playback before /me/player catches up.
                 return Ok(None);
             }
@@ -1216,14 +1189,14 @@ impl AppClient {
         let result = self
             .playlist_add_items(playlist_id.as_ref(), [playable_id.as_ref()], None)
             .await;
-        Ok(ClientResponse::PlaylistUpdated(
-            playlist_id.uri(),
-            PlaylistChange::Invalidate(
+        Ok(ClientResponse::PlaylistUpdated {
+            playlist_uri: playlist_id.uri(),
+            change: PlaylistChange::Invalidate(
                 result
                     .map(|_| ())
                     .context("add playlist item after removing existing occurrences"),
             ),
-        ))
+        })
     }
 
     /// Remove a track from a playlist
@@ -1240,10 +1213,10 @@ impl AppClient {
         )
         .await?;
 
-        Ok(ClientResponse::PlaylistUpdated(
-            playlist_id.uri(),
-            PlaylistChange::Removed(track_id),
-        ))
+        Ok(ClientResponse::PlaylistUpdated {
+            playlist_uri: playlist_id.uri(),
+            change: PlaylistChange::Removed(track_id),
+        })
     }
 
     /// Reorder items in a playlist
@@ -1270,14 +1243,14 @@ impl AppClient {
         )
         .await?;
 
-        Ok(ClientResponse::PlaylistUpdated(
-            playlist_id.uri(),
-            PlaylistChange::Reordered {
+        Ok(ClientResponse::PlaylistUpdated {
+            playlist_uri: playlist_id.uri(),
+            change: PlaylistChange::Reordered {
                 from: range_start,
                 to: insert_index,
                 length: range_length.unwrap_or(1),
             },
-        ))
+        })
     }
 
     pub(crate) async fn is_in_library(&self, id: LibraryId<'_>) -> Result<bool> {
@@ -2289,7 +2262,7 @@ pub(crate) mod tests {
             RequestDispatcher::new(&client, &state).execute(ClientRequest::InitializePlayback(
                 super::PlaybackInit {
                     resume: false,
-                    retired: None,
+                    retired_device_id: None,
                     streaming: false,
                 },
             )),
@@ -2311,8 +2284,8 @@ pub(crate) mod tests {
         previous.shutdown();
         let session = client.auth_config.session();
         let current = session.device_id().to_string();
-        let retired = client.spotify.set_session(session).await;
-        assert_eq!(retired.as_ref(), Some(&old));
+        let retired_device_id = client.spotify.set_session(session).await;
+        assert_eq!(retired_device_id.as_ref(), Some(&old));
 
         {
             let _devices = mock_devices(&[
@@ -2323,7 +2296,7 @@ pub(crate) mod tests {
             .await;
             assert_eq!(
                 client
-                    .find_available_device(true, retired.as_deref())
+                    .find_available_device(true, retired_device_id.as_deref())
                     .await
                     .unwrap(),
                 None
@@ -2353,7 +2326,7 @@ pub(crate) mod tests {
         RequestDispatcher::new(&client, &state)
             .execute(ClientRequest::InitializePlayback(super::PlaybackInit {
                 resume: false,
-                retired: retired.clone(),
+                retired_device_id: retired_device_id.clone(),
                 streaming: true,
             }))
             .await
@@ -2373,7 +2346,7 @@ pub(crate) mod tests {
             RequestDispatcher::new(&client, &state)
                 .execute(ClientRequest::InitializePlayback(super::PlaybackInit {
                     resume: true,
-                    retired: retired.clone(),
+                    retired_device_id: retired_device_id.clone(),
                     streaming: true,
                 }))
                 .await
@@ -2588,7 +2561,7 @@ pub(crate) mod tests {
             ResponseTemplate::new(204),
         )
         .await;
-        let request = ClientRequest::player(&state, PlayerRequest::ResumePause).unwrap();
+        let request = ClientRequest::Player(PlayerRequest::ResumePause);
         playback.device.volume_percent = Some(30);
         state.player.write().apply_playback(Some(playback));
         RequestDispatcher::new(&client, &state)
@@ -2631,7 +2604,7 @@ pub(crate) mod tests {
             }
 
             RequestDispatcher::new(&client, &state)
-                .execute(ClientRequest::player(&state, request).unwrap())
+                .execute(ClientRequest::Player(request))
                 .await
                 .unwrap();
             let requests = server.received_requests().await.unwrap();
@@ -2659,7 +2632,7 @@ pub(crate) mod tests {
                 .mount(&server)
                 .await;
             let err = RequestDispatcher::new(&client, &state)
-                .execute(ClientRequest::player(&state, PlayerRequest::NextTrack).unwrap())
+                .execute(ClientRequest::Player(PlayerRequest::NextTrack))
                 .await
                 .unwrap_err();
             assert!(err.is::<rspotify::ClientError>());
@@ -2693,7 +2666,7 @@ pub(crate) mod tests {
 
         state.player.write().apply_playback(Some(playback));
         let mut dispatcher = RequestDispatcher::new(&client, &state);
-        let request = ClientRequest::player(&state, PlayerRequest::NextTrack).unwrap();
+        let request = ClientRequest::Player(PlayerRequest::NextTrack);
         dispatcher.execute(request).await.unwrap_err();
         assert!(state.player.read().playback.is_none());
     }
