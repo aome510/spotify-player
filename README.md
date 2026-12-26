@@ -519,6 +519,7 @@ To add or modify shortcuts, see the [keymaps section](https://github.com/aome510
 The running app executes playback commands in order, including those from the CLI and media keys. The TUI queues relative volume changes and seeks even when the current volume or position is unknown. It uses the value available when the command runs, so a seek after a skip applies to the new track.
 
 - After starting or skipping a track or switching devices, the app waits one second and refreshes playback from Spotify before running the next command. Otherwise, it refreshes once, one second after the last command finishes.
+- A new playback command cancels a pending background refresh, so outdated requests don't pile up while Spotify is rate-limiting the app.
 - If starting playback or setting shuffle immediately afterward fails, the app shows the last known playback until the refresh, unless Spotify reports that the active device is missing.
 - Manual (`r`, `RefreshPlayback`) and periodic refreshes run immediately when idle. If a command or refresh is in progress or a refresh is scheduled, they share the next or ongoing refresh.
 - Changes reported by the integrated player, including volume changes, trigger a refresh after one second. Changes during the delay or refresh trigger one follow-up a second after that refresh finishes, without postponing it.

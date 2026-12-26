@@ -70,7 +70,7 @@ flowchart TD
     Write -->|Pause, seek, volume, mute, shuffle, repeat| Apply["Apply PlaybackUpdate locally"]
     Apply -->|More commands| Next
     Apply -->|Queue empty| Background["Background GET after 1 s"]
-    Background -->|New command supersedes timer or GET| Next
+    Background -->|New command cancels timer or GET| Next
     Background -->|Still owns task ID| Snapshot["Apply Spotify snapshot"]
     Write -->|Start, skip, transfer or recovery| Required["Required GET after 1 s"]
     Write -->|Start or follow-up shuffle failed| Keep["Keep last known playback"] --> Required
@@ -80,7 +80,7 @@ flowchart TD
 ```
 
 - Keep relative offsets in `PlayerRequest` until execution. `PlaybackMetadata` is a temporary snapshot, not a second playback buffer.
-- `PlaybackTask` is `Idle`, `Writing`, `Pending`, or `Reading`. Writes and **required** timers/reads block the FIFO; **background** timers/reads do not. Initialization starts as an immediate required read.
+- `PlaybackTask` is `Idle`, `Writing`, `Pending`, or `Reading`. Writes and **required** timers/reads block the FIFO; **background** timers/reads do not. Abort superseded background reads so they cannot accumulate during a cooldown, and check the task ID in case completion raced cancellation. Initialization starts as an immediate required read.
 - Manual, periodic, and end-of-track reads start immediately when idle; otherwise they share pending work. Consume `playback_changed` only when idle: streaming events (including volume changes) during a delay or read retain one follow-up without moving the first deadline.
 - Spotify's playback API is eventually consistent. The one-second delay reduces stale reads but cannot guarantee freshness. Accept the returned snapshot even if it differs from local state. A failed required read clears playback before queued commands resume.
 

@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use rspotify::model::Id as _;
 use tokio::{
-    task::{Id, JoinSet},
+    task::{AbortHandle, Id, JoinError, JoinSet},
     time::Instant,
 };
 use tracing::{Instrument, Span};
@@ -30,16 +30,16 @@ enum Refresh {
     Required,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum PlaybackTask {
     Idle,
     Pending(Instant, Refresh),
-    Reading(Id, Refresh),
+    Reading(AbortHandle, Refresh),
     Writing(Id),
 }
 
 impl PlaybackTask {
-    fn blocks_commands(self) -> bool {
+    fn blocks_commands(&self) -> bool {
         matches!(
             self,
             Self::Writing(_)
@@ -102,7 +102,7 @@ impl<'a> RequestDispatcher<'a> {
     pub async fn run(mut self, requests: flume::Receiver<ClientRequest>) {
         let mut reconnect = std::pin::pin!(handlers::wait_for_reconnect(self.state, self.client));
         while !self.closed || !self.tasks.is_empty() || !self.commands.is_empty() {
-            let playback = self.playback;
+            let playback = self.playback.clone();
             tokio::select! {
                 request = requests.recv_async(), if !self.closed => match request {
                     Ok(request) => self.dispatch(request),
@@ -110,7 +110,7 @@ impl<'a> RequestDispatcher<'a> {
                 },
                 // Notify retains one follow-up for events during the delay or fetch.
                 // A transfer's first GET can still be empty after streaming starts.
-                () = self.state.playback_changed.notified(), if !self.closed && playback == PlaybackTask::Idle => {
+                () = self.state.playback_changed.notified(), if !self.closed && matches!(playback, PlaybackTask::Idle) => {
                     self.schedule_refresh(Refresh::Background);
                 }
                 refresh = playback.wait_for_refresh(), if !self.closed || !self.commands.is_empty() => {
@@ -118,7 +118,11 @@ impl<'a> RequestDispatcher<'a> {
                 }
                 result = self.complete_next(), if !self.tasks.is_empty() => {
                     if let Err(err) = result {
-                        tracing::error!("Failed to handle client request: {err:#}");
+                        if err.downcast_ref::<JoinError>().is_some_and(JoinError::is_cancelled) {
+                            tracing::debug!("Cancelled client request: {err:#}");
+                        } else {
+                            tracing::error!("Failed to handle client request: {err:#}");
+                        }
                     }
                 }
                 init = &mut reconnect, if !self.closed => {
@@ -142,11 +146,14 @@ impl<'a> RequestDispatcher<'a> {
     }
 
     fn start_command(&mut self, request: ClientRequest) {
-        // Replacing the read's ID revokes its right to publish, without waiting for it.
+        // Don't let superseded reads pile up behind a Retry-After cooldown.
+        if let PlaybackTask::Reading(task, Refresh::Background) = &self.playback {
+            task.abort();
+        }
         self.playback = if matches!(request, ClientRequest::InitializePlayback(_)) {
             PlaybackTask::Reading(self.spawn_request(request), Refresh::Required)
         } else {
-            PlaybackTask::Writing(self.spawn_request(request))
+            PlaybackTask::Writing(self.spawn_request(request).id())
         };
     }
 
@@ -202,7 +209,7 @@ impl<'a> RequestDispatcher<'a> {
                 return;
             }
             ClientRequest::GetCurrentPlayback => {
-                if self.playback == PlaybackTask::Idle {
+                if matches!(self.playback, PlaybackTask::Idle) {
                     self.refresh_playback(Refresh::Background);
                 }
                 return;
@@ -219,7 +226,7 @@ impl<'a> RequestDispatcher<'a> {
                     return;
                 }
                 let task = self.spawn_request(request);
-                self.contexts.insert(uri, task);
+                self.contexts.insert(uri, task.id());
                 return;
             }
             ClientRequest::GetLyrics { track_id }
@@ -232,7 +239,7 @@ impl<'a> RequestDispatcher<'a> {
         self.spawn_request(request);
     }
 
-    fn spawn_request(&mut self, request: ClientRequest) -> Id {
+    fn spawn_request(&mut self, request: ClientRequest) -> AbortHandle {
         let client = self.client.clone();
         let span = tracing::info_span!("client_request", ?request);
         let playback = if matches!(request, ClientRequest::Player(_)) {
@@ -263,17 +270,15 @@ impl<'a> RequestDispatcher<'a> {
         operation: impl std::future::Future<Output = Result<ClientResponse>> + Send + 'static,
         span: Span,
         started: Instant,
-    ) -> Id {
-        self.tasks
-            .spawn(async move {
-                let response = operation.instrument(span.clone()).await?;
-                Ok(CompletedRequest {
-                    response,
-                    started,
-                    span,
-                })
+    ) -> AbortHandle {
+        self.tasks.spawn(async move {
+            let response = operation.instrument(span.clone()).await?;
+            Ok(CompletedRequest {
+                response,
+                started,
+                span,
             })
-            .id()
+        })
     }
 
     async fn complete_next(&mut self) -> Result<()> {
@@ -295,7 +300,7 @@ impl<'a> RequestDispatcher<'a> {
             PlaybackTask::Writing(owner) if owner == id => {
                 self.schedule_refresh(Refresh::Background);
             }
-            PlaybackTask::Reading(owner, refresh) if owner == id => {
+            PlaybackTask::Reading(ref owner, refresh) if owner.id() == id => {
                 if refresh == Refresh::Required && result.is_err() {
                     // Do not target the previous device or track after a failed sync.
                     self.state.player.write().apply_playback(None);
@@ -358,7 +363,8 @@ impl<'a> RequestDispatcher<'a> {
         match completed.response {
             Response::Done => {}
             Response::CurrentPlayback(playback) => {
-                if !matches!(self.playback, PlaybackTask::Reading(owner, _) if owner == id) {
+                // A background read may have completed just before it was cancelled.
+                if !matches!(&self.playback, PlaybackTask::Reading(owner, _) if owner.id() == id) {
                     return Ok(());
                 }
                 let changed = state.player.write().apply_playback(playback.map(|p| *p));
@@ -784,6 +790,63 @@ mod tests {
         assert!(state.player.read().current_playback().unwrap().is_playing);
         dispatcher.finish(load, loaded).unwrap();
         assert!(state.data.read().caches.context.contains_key(&id.uri()));
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_background_refresh_runs_after_a_cooldown() {
+        let server = MockServer::start().await;
+        let (client, state) = app_with_middleware(&server).await;
+        state.player.write().apply_playback(Some(local_playback()));
+        expect_request(
+            &server,
+            "PUT",
+            "/v1/me/player/pause",
+            ResponseTemplate::new(429).insert_header("retry-after", "60"),
+        )
+        .await;
+        let pause = ClientRequest::Player(PlayerRequest::Pause);
+        assert!(RequestDispatcher::new(&client, &state)
+            .execute(pause)
+            .await
+            .is_err());
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player/volume"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me/player"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        tokio::time::pause();
+        let (tx, dispatcher) = start_dispatcher(client, &state);
+        for expected in [51, 52, 53] {
+            tx.send(ClientRequest::Player(PlayerRequest::ChangeVolume(1)))
+                .unwrap();
+            wait_until(|| {
+                state
+                    .player
+                    .read()
+                    .playback
+                    .as_ref()
+                    .unwrap()
+                    .device
+                    .volume_percent
+                    == Some(expected)
+            })
+            .await;
+            tokio::time::advance(Duration::from_millis(1100)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        tokio::time::advance(Duration::from_secs(62)).await;
+        wait_until(|| state.player.read().playback.is_none()).await;
+        drop(tx);
+        dispatcher.await.unwrap();
     }
 
     #[tokio::test]
