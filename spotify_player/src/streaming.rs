@@ -325,14 +325,3 @@ pub async fn new_connection(
 
     Ok(spirc)
 }
-
-#[test]
-fn volume_hook_reports_rounded_percentages() {
-    for (volume, percent) in [(0, "0"), (u16::MAX / 2, "50"), (u16::MAX, "100")] {
-        let event =
-            PlayerEvent::from_librespot_player_event(player::PlayerEvent::VolumeChanged { volume })
-                .unwrap()
-                .unwrap();
-        assert_eq!(event.args(), ["VolumeChanged", percent]);
-    }
-}

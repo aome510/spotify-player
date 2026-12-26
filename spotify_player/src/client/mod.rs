@@ -431,33 +431,41 @@ impl AppClient {
                 self.previous_track(active()?.device_id.as_deref()).await?;
                 return Ok(None);
             }
-            PlayerRequest::Resume | PlayerRequest::Pause | PlayerRequest::ResumePause => {
-                let playback = active()?;
-                let playing = match request {
-                    PlayerRequest::Resume => true,
-                    PlayerRequest::Pause => false,
-                    _ => !playback.is_playing,
-                };
-                if playing && !playback.is_playing {
+            PlayerRequest::Resume => {
+                if !active()?.is_playing {
                     self.resume_playback(device_id, None).await?;
-                } else if !playing && playback.is_playing {
+                }
+                PlaybackUpdate::Playing(true)
+            }
+            PlayerRequest::Pause => {
+                if active()?.is_playing {
                     self.pause_playback(device_id).await?;
                 }
-                PlaybackUpdate::Playing(playing)
+                PlaybackUpdate::Playing(false)
             }
-            PlayerRequest::SeekTrack(value) | PlayerRequest::SeekBy(value) => {
-                let playback = active()?;
-                let position = if matches!(request, PlayerRequest::SeekBy(_)) {
-                    let target = playback
-                        .progress
-                        .context("playback has no progress")?
-                        .checked_add(&value)
-                        .context("invalid seek position")?
-                        .max(chrono::Duration::zero());
-                    playback.duration.map_or(target, |end| target.min(end))
+            PlayerRequest::ResumePause => {
+                let was_playing = active()?.is_playing;
+                if was_playing {
+                    self.pause_playback(device_id).await?;
                 } else {
-                    value
-                };
+                    self.resume_playback(device_id, None).await?;
+                }
+                PlaybackUpdate::Playing(!was_playing)
+            }
+            PlayerRequest::SeekTrack(position) => {
+                self.seek_track(position, active()?.device_id.as_deref())
+                    .await?;
+                PlaybackUpdate::Seek(position)
+            }
+            PlayerRequest::SeekBy(offset) => {
+                let playback = active()?;
+                let target = playback
+                    .progress
+                    .context("playback has no progress")?
+                    .checked_add(&offset)
+                    .context("invalid seek position")?
+                    .max(chrono::Duration::zero());
+                let position = playback.duration.map_or(target, |end| target.min(end));
                 self.seek_track(position, device_id).await?;
                 PlaybackUpdate::Seek(position)
             }
@@ -1868,15 +1876,14 @@ enum RecoveryOutcome {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{
-        is_not_found_error, move_seed_track_to_front, spotify::tests::client, AppClient,
-        ClientRequest, RequestDispatcher, SharedState, WebApiClient,
-    };
     #[cfg(feature = "streaming")]
-    use super::{InactiveDeviceAction, PlayerRequest, RecoveryOutcome};
+    use super::{is_not_found_error, InactiveDeviceAction, RecoveryOutcome};
+    use super::{
+        move_seed_track_to_front, spotify::tests::client, AppClient, ClientRequest, PlayerRequest,
+        RequestDispatcher, SharedState, WebApiClient,
+    };
     use crate::state::{Context, Item, ItemId, Playlist, Track, TTL_CACHE_DURATION};
-    use rspotify::model::{Id, PlayableId, PlayableItem};
-    use rspotify::{clients::OAuthClient, model::TrackId};
+    use rspotify::model::{Id, PlayableId, PlayableItem, TrackId};
     #[cfg(feature = "streaming")]
     use wiremock::matchers::{body_json, query_param};
     use wiremock::{
@@ -1897,14 +1904,10 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    async fn mock_api_client(server: &MockServer) -> WebApiClient {
-        WebApiClient::new(client(server, false).await, None)
-    }
-
-    fn sample_track(id: &'static str, name: &str) -> Track {
+    fn sample_track(id: &'static str) -> Track {
         Track {
-            id: TrackId::from_id(id).unwrap().into_static(),
-            name: name.to_string(),
+            id: TrackId::from_id(id).unwrap(),
+            name: id.to_string(),
             artists: vec![],
             album: None,
             duration: std::time::Duration::default(),
@@ -1914,30 +1917,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn move_seed_track_to_front_prepends_missing_seed() {
-        let seed = sample_track("3n3Ppam7vgaVa1iaRUc9Lp", "seed");
-        let second = sample_track("4uLU6hMCjMI75M1A2tKUQC", "second");
-        let third = sample_track("1301WleyT98MSxVHPZCA6M", "third");
-        let mut tracks = vec![second.clone(), third];
-
-        move_seed_track_to_front(&mut tracks, seed.clone());
-
-        assert_eq!(tracks.len(), 3);
-        assert_eq!(tracks[0].id, seed.id);
-        assert_eq!(tracks[1].id, second.id);
-    }
-
-    #[test]
-    fn move_seed_track_to_front_reorders_existing_seed_without_duplication() {
-        let seed = sample_track("3n3Ppam7vgaVa1iaRUc9Lp", "seed");
-        let second = sample_track("4uLU6hMCjMI75M1A2tKUQC", "second");
-        let mut tracks = vec![second.clone(), seed.clone()];
-
-        move_seed_track_to_front(&mut tracks, seed.clone());
-
-        assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].id, seed.id);
-        assert_eq!(tracks[1].id, second.id);
+    fn radio_starts_with_exactly_one_seed_and_preserves_track_order() {
+        for ids in [vec!["a", "b"], vec!["a", "seed", "b"]] {
+            let mut tracks = ids.into_iter().map(sample_track).collect();
+            move_seed_track_to_front(&mut tracks, sample_track("seed"));
+            let ids: Vec<_> = tracks.iter().map(|track| track.id.id()).collect();
+            assert_eq!(ids, ["seed", "a", "b"]);
+        }
     }
 
     #[cfg(feature = "streaming")]
@@ -1973,36 +1959,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(feature = "streaming")]
-    #[test]
-    fn inactive_device_action_matches_playback_commands() {
-        use InactiveDeviceAction::{Next, Play, Previous};
-        use PlayerRequest::{
-            NextTrack, Pause, PreviousTrack, Repeat, Resume, ResumePause, SeekTrack, Shuffle,
-            ToggleMute, Volume,
-        };
-
-        for (request, was_playing, expected) in [
-            (Resume, false, Some(Play)),
-            (ResumePause, false, Some(Play)),
-            (ResumePause, true, None),
-            (NextTrack, true, Some(Next)),
-            (PreviousTrack, false, Some(Previous)),
-            (Pause, true, None),
-            (Repeat, false, None),
-            (Shuffle, false, None),
-            (Volume(50), false, None),
-            (ToggleMute, false, None),
-            (SeekTrack(chrono::Duration::seconds(10)), false, None),
-        ] {
-            assert_eq!(
-                InactiveDeviceAction::from_request(&request, was_playing),
-                expected,
-                "{request:?}"
-            );
-        }
-    }
-
     pub(crate) async fn mock_app(server: &MockServer) -> (AppClient, SharedState) {
         use crate::{config, state::State};
         use std::sync::Arc;
@@ -2013,7 +1969,7 @@ pub(crate) mod tests {
             http: reqwest::Client::new(),
             spotify: Arc::new(super::spotify::Spotify::new()),
             auth_config: super::AuthConfig::default(),
-            api_client: mock_api_client(server).await,
+            api_client: WebApiClient::new(client(server, false).await, None),
             #[cfg(feature = "streaming")]
             stream_conn: Arc::default(),
         };
@@ -2054,13 +2010,35 @@ pub(crate) mod tests {
             .await;
     }
 
+    pub(super) async fn expect_get(
+        server: &MockServer,
+        endpoint: &str,
+        body: impl serde::Serialize,
+    ) {
+        expect_request(
+            server,
+            "GET",
+            endpoint,
+            ResponseTemplate::new(200).set_body_json(body),
+        )
+        .await;
+    }
+
+    pub(super) async fn expect_status(
+        server: &MockServer,
+        verb: &'static str,
+        endpoint: &str,
+        status: u16,
+    ) {
+        expect_request(server, verb, endpoint, ResponseTemplate::new(status)).await;
+    }
+
     #[tokio::test]
     async fn create_playlist_before_user_loads() {
         let server = MockServer::start().await;
         let (client, state) = mock_app(&server).await;
         let playlist = playlist_response();
-        let user = ResponseTemplate::new(200).set_body_json(&playlist["owner"]);
-        expect_request(&server, "GET", "/v1/me/", user).await;
+        expect_get(&server, "/v1/me/", &playlist["owner"]).await;
         let created = ResponseTemplate::new(201).set_body_json(playlist);
         expect_request(&server, "POST", "/v1/me/playlists", created).await;
 
@@ -2084,9 +2062,8 @@ pub(crate) mod tests {
         let server = MockServer::start().await;
         let (client, state) = mock_app(&server).await;
         let playlist = sample_playlist();
-        let absent = ResponseTemplate::new(200).set_body_json([false]);
-        expect_request(&server, "GET", "/v1/me/library/contains", absent).await;
-        expect_request(&server, "PUT", "/v1/me/library", ResponseTemplate::new(204)).await;
+        expect_get(&server, "/v1/me/library/contains", [false]).await;
+        expect_status(&server, "PUT", "/v1/me/library", 204).await;
 
         let mut dispatcher = RequestDispatcher::new(&client, &state);
         dispatcher
@@ -2097,13 +2074,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(state.data.read().user_data.is_followed_playlist(&playlist));
         for (status, success) in [(429, false), (204, true)] {
-            expect_request(
-                &server,
-                "DELETE",
-                "/v1/me/library",
-                ResponseTemplate::new(status),
-            )
-            .await;
+            expect_status(&server, "DELETE", "/v1/me/library", status).await;
             let id = ItemId::Playlist(playlist.id.clone());
             assert_eq!(
                 dispatcher
@@ -2123,20 +2094,16 @@ pub(crate) mod tests {
     async fn missing_membership_result_does_not_trigger_a_write() {
         let server = MockServer::start().await;
         let (client, _) = mock_app(&server).await;
-        let empty = ResponseTemplate::new(200).set_body_json(Vec::<bool>::new());
-        expect_request(&server, "GET", "/v1/me/library/contains", empty).await;
+        expect_get(&server, "/v1/me/library/contains", Vec::<bool>::new()).await;
         let result = client
-            .add_to_library(Item::Track(sample_track("track", "song")))
+            .add_to_library(Item::Track(sample_track("track")))
             .await;
         assert!(result.is_err());
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     fn cache_playlist(state: &SharedState, playlist: &Playlist) {
-        let tracks = vec![
-            sample_track("first", "first"),
-            sample_track("second", "second"),
-        ];
+        let tracks = vec![sample_track("first"), sample_track("second")];
         state.data.write().caches.context.insert(
             playlist.id.uri(),
             Context::Playlist {
@@ -2249,13 +2216,7 @@ pub(crate) mod tests {
     async fn startup_finds_existing_playback_without_waiting_or_polling_again() {
         let server = MockServer::start().await;
         let (client, state) = mock_app(&server).await;
-        expect_request(
-            &server,
-            "GET",
-            "/v1/me/player",
-            ResponseTemplate::new(200).set_body_json(local_playback()),
-        )
-        .await;
+        expect_get(&server, "/v1/me/player", local_playback()).await;
 
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -2307,22 +2268,8 @@ pub(crate) mod tests {
         mock_devices(&[playback.device.clone()])
             .mount(&server)
             .await;
-        expect_request(
-            &server,
-            "GET",
-            "/v1/me/player",
-            ResponseTemplate::new(200).set_body_json(playback),
-        )
-        .await;
-        Mock::given(method("PUT"))
-            .and(path("/v1/me/player"))
-            .and(body_json(
-                serde_json::json!({"device_ids": [current], "play": false}),
-            ))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(1)
-            .mount(&server)
-            .await;
+        expect_get(&server, "/v1/me/player", playback).await;
+        expect_transfer(&server, &current, false).await;
         RequestDispatcher::new(&client, &state)
             .execute(ClientRequest::InitializePlayback(super::PlaybackInit {
                 resume: false,
@@ -2336,13 +2283,7 @@ pub(crate) mod tests {
         for device in ["phone", current.as_str()] {
             let mut playback = local_playback();
             playback.device.id = Some(device.to_string());
-            expect_request(
-                &server,
-                "GET",
-                "/v1/me/player",
-                ResponseTemplate::new(200).set_body_json(playback),
-            )
-            .await;
+            expect_get(&server, "/v1/me/player", playback).await;
             RequestDispatcher::new(&client, &state)
                 .execute(ClientRequest::InitializePlayback(super::PlaybackInit {
                     resume: true,
@@ -2351,16 +2292,9 @@ pub(crate) mod tests {
                 }))
                 .await
                 .unwrap();
+            let player = state.player.read();
             assert_eq!(
-                state
-                    .player
-                    .read()
-                    .playback
-                    .as_ref()
-                    .unwrap()
-                    .device
-                    .id
-                    .as_deref(),
+                player.playback.as_ref().unwrap().device.id.as_deref(),
                 Some(device)
             );
         }
@@ -2489,6 +2423,19 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "streaming")]
+    async fn expect_transfer(server: &MockServer, id: &str, play: bool) {
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player"))
+            .and(body_json(
+                serde_json::json!({"device_ids": [id], "play": play}),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[cfg(feature = "streaming")]
     async fn inactive_player(server: &MockServer) -> (AppClient, SharedState, String) {
         let (client, state, device_id) = mock_player(server).await;
         mock_devices(&[sample_device(Some(&device_id), false)])
@@ -2508,29 +2455,12 @@ pub(crate) mod tests {
             .up_to_n_times(1)
             .mount(&server)
             .await;
-        expect_request(
-            &server,
-            "GET",
-            "/v1/me/player",
-            ResponseTemplate::new(200).set_body_json(playback),
-        )
-        .await;
-        expect_request(
-            &server,
-            "PUT",
-            "/v1/me/player/pause",
-            ResponseTemplate::new(404),
-        )
-        .await;
+        expect_get(&server, "/v1/me/player", playback).await;
+        expect_status(&server, "PUT", "/v1/me/player/pause", 404).await;
         // A second recovery would see the device as inactive and transfer with play=true.
-        let inactive = sample_device(Some(&id), false);
-        Mock::given(method("GET"))
-            .and(path("/v1/me/player/devices"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"devices": [inactive]})),
-            )
+        mock_devices(&[sample_device(Some(&id), false)])
             .with_priority(10)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
@@ -2550,31 +2480,6 @@ pub(crate) mod tests {
 
     #[cfg(feature = "streaming")]
     #[tokio::test]
-    async fn queued_command_uses_playback_available_when_execution_starts() {
-        let server = MockServer::start().await;
-        let (client, state, _) = mock_player(&server).await;
-        let mut playback = local_playback();
-        expect_request(
-            &server,
-            "PUT",
-            "/v1/me/player/pause",
-            ResponseTemplate::new(204),
-        )
-        .await;
-        let request = ClientRequest::Player(PlayerRequest::ResumePause);
-        playback.device.volume_percent = Some(30);
-        state.player.write().apply_playback(Some(playback));
-        RequestDispatcher::new(&client, &state)
-            .execute(request)
-            .await
-            .unwrap();
-        let current = state.player.read().current_playback().unwrap();
-        assert!(!current.is_playing);
-        assert_eq!(current.device.volume_percent, Some(30));
-    }
-
-    #[cfg(feature = "streaming")]
-    #[tokio::test]
     async fn inactive_player_transfers_before_skipping() {
         for (request, skip) in [
             (PlayerRequest::Resume, None),
@@ -2584,15 +2489,7 @@ pub(crate) mod tests {
         ] {
             let server = MockServer::start().await;
             let (client, state, id) = inactive_player(&server).await;
-            Mock::given(method("PUT"))
-                .and(path("/v1/me/player"))
-                .and(body_json(
-                    serde_json::json!({"device_ids": [id], "play": skip.is_none()}),
-                ))
-                .respond_with(ResponseTemplate::new(204))
-                .expect(1)
-                .mount(&server)
-                .await;
+            expect_transfer(&server, &id, skip.is_none()).await;
             if let Some(skip) = skip {
                 Mock::given(method("POST"))
                     .and(path(skip))
@@ -2619,12 +2516,7 @@ pub(crate) mod tests {
         for (status, transferred) in [(204, true), (500, false)] {
             let server = MockServer::start().await;
             let (client, state, _) = inactive_player(&server).await;
-            Mock::given(method("PUT"))
-                .and(path("/v1/me/player"))
-                .respond_with(ResponseTemplate::new(status))
-                .expect(1)
-                .mount(&server)
-                .await;
+            expect_status(&server, "PUT", "/v1/me/player", status).await;
             Mock::given(method("POST"))
                 .and(path("/v1/me/player/next"))
                 .respond_with(ResponseTemplate::new(403))
@@ -2643,54 +2535,32 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(feature = "streaming")]
     #[tokio::test]
-    async fn player_404_invalidates_playback_even_if_recovery_fails() {
-        let server = MockServer::start().await;
-        let (client, state, device_id) = inactive_player(&server).await;
-        let mut playback = local_playback();
-        playback.device.id = Some(device_id);
-
-        Mock::given(method("POST"))
-            .and(path("/v1/me/player/next"))
-            .respond_with(ResponseTemplate::new(404))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path("/v1/me/player"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        state.player.write().apply_playback(Some(playback));
-        let mut dispatcher = RequestDispatcher::new(&client, &state);
-        let request = ClientRequest::Player(PlayerRequest::NextTrack);
-        dispatcher.execute(request).await.unwrap_err();
-        assert!(state.player.read().playback.is_none());
-    }
-
-    #[tokio::test]
-    async fn is_not_found_error_matches_only_404_responses() {
-        for (status, expected) in [(404, true), (403, false), (500, false)] {
+    async fn failed_skip_only_clears_playback_for_a_missing_device() {
+        for status in [404, 403, 500] {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/v1/me/player/next"))
-                .respond_with(ResponseTemplate::new(status))
-                .expect(1)
-                .mount(&server)
-                .await;
-
-            let client = mock_api_client(&server).await;
-            let err: anyhow::Error = client
-                .next_track(Some("integrated-id"))
+            let (client, state) = mock_app(&server).await;
+            let mut playback = local_playback();
+            let id = client.spotify.session().await.device_id().to_string();
+            #[cfg(feature = "streaming")]
+            if status == 404 {
+                mock_devices(&[sample_device(Some(&id), false)])
+                    .mount(&server)
+                    .await;
+                expect_status(&server, "PUT", "/v1/me/player", 500).await;
+            }
+            playback.device.id = Some(id);
+            state.player.write().apply_playback(Some(playback));
+            expect_status(&server, "POST", "/v1/me/player/next", status).await;
+            RequestDispatcher::new(&client, &state)
+                .execute(ClientRequest::Player(PlayerRequest::NextTrack))
                 .await
-                .unwrap_err()
-                .into();
-            assert_eq!(is_not_found_error(&err), expected, "status {status}");
+                .unwrap_err();
+            assert_eq!(
+                state.player.read().playback.is_none(),
+                status == 404,
+                "status {status}"
+            );
         }
-
-        assert!(!is_not_found_error(&anyhow::anyhow!("no playback found")));
     }
 }

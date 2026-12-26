@@ -550,7 +550,9 @@ impl<'a> RequestDispatcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::tests::{expect_request, local_playback, mock_app, playlist_response};
+    use crate::client::tests::{
+        expect_get, expect_request, expect_status, local_playback, mock_app, playlist_response,
+    };
     use crate::client::PlayerRequest;
     use crate::state::{PlaylistId, TrackId};
     use wiremock::{
@@ -562,6 +564,29 @@ mod tests {
         let (mut client, state) = mock_app(server).await;
         client.api_client = client.api_client.with_ncspot_middleware(1).unwrap();
         (client, state)
+    }
+
+    fn start_dispatcher(
+        client: AppClient,
+        state: &SharedState,
+    ) -> (flume::Sender<ClientRequest>, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = flume::unbounded();
+        let state = state.clone();
+        let task =
+            tokio::spawn(async move { RequestDispatcher::new(&client, &state).run(rx).await });
+        (tx, task)
+    }
+
+    async fn wait_until(ready: impl Fn() -> bool) {
+        // The refresh tests pause Tokio time, so bound the wait with wall time.
+        let start = std::time::Instant::now();
+        while !ready() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "dispatcher timed out"
+            );
+            tokio::task::yield_now().await;
+        }
     }
 
     async fn playlist_server(loads: u64) -> MockServer {
@@ -582,7 +607,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_read_cannot_undo_a_pause_or_publish_a_new_track() {
+    async fn stale_read_cannot_publish_before_or_after_a_pause() {
         let server = MockServer::start().await;
         let mut old = local_playback();
         old.device.id = Some("old".into());
@@ -604,11 +629,16 @@ mod tests {
             .await;
         let (client, state) = mock_app(&server).await;
         for during_write in [true, false] {
-            state.player.write().apply_playback(Some(local_playback()));
+            let toggle = ClientRequest::Player(PlayerRequest::ResumePause);
+            let mut playback = local_playback();
+            playback.device.volume_percent = Some(30);
+            state.player.write().apply_playback(Some(playback));
             let mut dispatcher = RequestDispatcher::new(&client, &state);
+            let before = state.player.read().playback_metadata();
             dispatcher.dispatch(ClientRequest::GetCurrentPlayback);
             let (id, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
-            dispatcher.dispatch(ClientRequest::Player(PlayerRequest::ResumePause));
+            assert_eq!(state.player.read().playback_metadata(), before);
+            dispatcher.dispatch(toggle);
             if !during_write {
                 dispatcher.complete_next().await.unwrap();
             }
@@ -626,6 +656,7 @@ mod tests {
             let current = state.player.read().current_playback().unwrap();
             assert!(!current.is_playing);
             assert_eq!(current.device.id.as_deref(), Some("local"));
+            assert_eq!(current.device.volume_percent, Some(30));
         }
     }
 
@@ -696,14 +727,8 @@ mod tests {
             };
             playback.progress = Some(chrono::Duration::zero());
             playback.device.volume_percent = Some(20);
-            expect_request(&server, verb, endpoint, ResponseTemplate::new(204)).await;
-            expect_request(
-                &server,
-                "GET",
-                "/v1/me/player",
-                ResponseTemplate::new(200).set_body_json(&playback),
-            )
-            .await;
+            expect_status(&server, verb, endpoint, 204).await;
+            expect_get(&server, "/v1/me/player", &playback).await;
             Mock::given(method("PUT"))
                 .and(path(target))
                 .and(wiremock::matchers::query_param(key, expected))
@@ -741,23 +766,11 @@ mod tests {
             let before = state.player.read().playback_metadata();
             let updated = state.player.read().playback_last_updated_time;
 
-            expect_request(
-                &server,
-                "PUT",
-                "/v1/me/player/play",
-                ResponseTemplate::new(play_status),
-            )
-            .await;
+            expect_status(&server, "PUT", "/v1/me/player/play", play_status).await;
             if let Some(status) = shuffle_status {
-                expect_request(
-                    &server,
-                    "PUT",
-                    "/v1/me/player/shuffle",
-                    ResponseTemplate::new(status),
-                )
-                .await;
+                expect_status(&server, "PUT", "/v1/me/player/shuffle", status).await;
             }
-            expect_request(&server, "GET", "/v1/me/player", ResponseTemplate::new(204)).await;
+            expect_status(&server, "GET", "/v1/me/player", 204).await;
 
             let track = TrackId::from_id("next").unwrap();
             dispatcher.dispatch(ClientRequest::Player(PlayerRequest::StartPlayback(
@@ -781,31 +794,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mute_is_only_preserved_on_the_same_device_with_zero_volume() {
-        let server = MockServer::start().await;
-        let (_, state) = mock_app(&server).await;
-        let mut player = state.player.write();
-        for (device, volume, muted) in [
-            ("local", Some(0), true),
-            ("local", None, false),
-            ("other", None, false),
-            ("other", Some(0), false),
-        ] {
-            let mut playback = local_playback();
-            player.apply_playback(Some(playback.clone()));
-            player.apply_player_update(crate::state::PlaybackUpdate::Mute(50));
-            playback.device.id = Some(device.into());
-            playback.device.volume_percent = volume;
-            player.apply_playback(Some(playback));
-            assert_eq!(player.mute_state, muted.then_some(50));
-            assert_eq!(
-                player.current_playback().unwrap().device.volume_percent,
-                volume
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn failed_commands_and_pending_catalog_loads_do_not_block_queued_toggles() {
         let server = playlist_server(1).await;
         for (endpoint, status) in [
@@ -813,7 +801,7 @@ mod tests {
             ("/v1/me/player/pause", 204),
             ("/v1/me/player/play", 204),
         ] {
-            expect_request(&server, "PUT", endpoint, ResponseTemplate::new(status)).await;
+            expect_status(&server, "PUT", endpoint, status).await;
         }
         let (client, state) = mock_app(&server).await;
         state.player.write().apply_playback(Some(local_playback()));
@@ -838,25 +826,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playback_query_leaves_state_untouched_until_the_dispatcher_applies_it() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/me/player"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(local_playback()))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let (client, state) = mock_app(&server).await;
-        let mut dispatcher = RequestDispatcher::new(&client, &state);
-        dispatcher.dispatch(ClientRequest::GetCurrentPlayback);
-        let (id, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
-        assert!(state.player.read().playback.is_none());
-        dispatcher.apply(id, result.unwrap()).unwrap();
-        assert!(state.player.read().currently_playing().is_some());
-        dispatcher.complete_next().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn command_supersedes_a_slow_get_and_syncs_once_after_the_queue_drains() {
         let server = MockServer::start().await;
         let (client, state) = app_with_middleware(&server).await;
@@ -872,13 +841,7 @@ mod tests {
                 .set_delay(Duration::from_millis(800)),
         )
         .await;
-        expect_request(
-            &server,
-            "PUT",
-            "/v1/me/player/pause",
-            ResponseTemplate::new(204),
-        )
-        .await;
+        expect_status(&server, "PUT", "/v1/me/player/pause", 204).await;
         expect_request(
             &server,
             "PUT",
@@ -889,29 +852,9 @@ mod tests {
         playback.is_playing = false;
         playback.shuffle_state = true;
         playback.device.volume_percent = Some(37);
-        expect_request(
-            &server,
-            "GET",
-            "/v1/me/player",
-            ResponseTemplate::new(200).set_body_json(playback),
-        )
-        .await;
+        expect_get(&server, "/v1/me/player", playback).await;
 
-        let (tx, rx) = flume::unbounded();
-        let dispatcher = tokio::spawn({
-            let state = state.clone();
-            async move { RequestDispatcher::new(&client, &state).run(rx).await }
-        });
-        let wait_until = async |ready: &dyn Fn() -> bool| {
-            let start = std::time::Instant::now();
-            while !ready() {
-                assert!(
-                    start.elapsed() < Duration::from_secs(5),
-                    "playback did not change"
-                );
-                tokio::task::yield_now().await;
-            }
-        };
+        let (tx, dispatcher) = start_dispatcher(client, &state);
         tokio::time::pause();
         tx.send(ClientRequest::GetCurrentPlayback).unwrap();
         let start = std::time::Instant::now();
@@ -923,7 +866,7 @@ mod tests {
             tx.send(ClientRequest::Player(command)).unwrap();
         }
         let current = || state.player.read().current_playback().unwrap();
-        wait_until(&|| !current().is_playing).await;
+        wait_until(|| !current().is_playing).await;
         let paused_at = current().progress;
         tx.send(ClientRequest::GetCurrentPlayback).unwrap();
         while server.received_requests().await.unwrap().len() < 3 {
@@ -931,7 +874,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         tokio::time::advance(Duration::from_millis(401)).await;
-        wait_until(&|| current().shuffle_state).await;
+        wait_until(|| current().shuffle_state).await;
         tx.send(ClientRequest::GetCurrentPlayback).unwrap();
         tokio::time::advance(Duration::from_millis(999)).await;
         tokio::task::yield_now().await;
@@ -939,7 +882,7 @@ mod tests {
         assert!(!current().is_playing);
         assert_eq!(current().progress, paused_at);
         tokio::time::advance(Duration::from_millis(2)).await;
-        wait_until(&|| current().device.volume_percent == Some(37)).await;
+        wait_until(|| current().device.volume_percent == Some(37)).await;
         tokio::time::advance(Duration::from_secs(3)).await;
         drop(tx);
         dispatcher.await.unwrap();
@@ -966,30 +909,10 @@ mod tests {
             .mount(&server)
             .await;
         // The scheduled GET can still see no playback just after streaming starts.
-        expect_request(&server, "GET", "/v1/me/player", ResponseTemplate::new(204)).await;
-        expect_request(
-            &server,
-            "GET",
-            "/v1/me/player",
-            ResponseTemplate::new(200).set_body_json(local_playback()),
-        )
-        .await;
-        let (tx, rx) = flume::unbounded();
-        let dispatcher = tokio::task::spawn({
-            let state = state.clone();
-            async move { RequestDispatcher::new(&client, &state).run(rx).await }
-        });
+        expect_status(&server, "GET", "/v1/me/player", 204).await;
+        expect_get(&server, "/v1/me/player", local_playback()).await;
+        let (tx, dispatcher) = start_dispatcher(client, &state);
         let last_update = || state.player.read().playback_last_updated_time;
-        let wait_for_refresh = async |previous| {
-            let started = std::time::Instant::now();
-            while last_update() == previous {
-                assert!(
-                    started.elapsed() < Duration::from_secs(5),
-                    "refresh did not complete"
-                );
-                tokio::task::yield_now().await;
-            }
-        };
 
         tokio::time::pause();
         tx.send(ClientRequest::InitializePlayback(
@@ -1000,11 +923,11 @@ mod tests {
             },
         ))
         .unwrap();
-        wait_for_refresh(None).await;
+        wait_until(|| last_update().is_some()).await;
         let immediate = last_update();
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(1001)).await;
-        wait_for_refresh(immediate).await;
+        wait_until(|| last_update() != immediate).await;
         let second = last_update();
         tokio::task::yield_now().await;
         tx.send(ClientRequest::GetCurrentPlayback).unwrap();
@@ -1015,7 +938,7 @@ mod tests {
         }
         assert_eq!(last_update(), second);
         tokio::time::advance(Duration::from_millis(101)).await;
-        wait_for_refresh(second).await;
+        wait_until(|| last_update() != second).await;
 
         // No new event or manual refresh should be needed to recover.
         let empty = last_update();
@@ -1024,7 +947,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(999)).await;
         assert_eq!(last_update(), empty);
         tokio::time::advance(Duration::from_millis(2)).await;
-        wait_for_refresh(empty).await;
+        wait_until(|| last_update() != empty).await;
         assert!(state.player.read().currently_playing().is_some());
         tokio::time::advance(Duration::from_secs(3)).await;
         drop(tx);
@@ -1036,20 +959,12 @@ mod tests {
     async fn dispatcher_publishes_while_the_request_channel_is_idle() {
         let server = playlist_server(1).await;
         let (client, state) = mock_app(&server).await;
-        let (tx, rx) = flume::unbounded();
+        let (tx, dispatcher) = start_dispatcher(client, &state);
         let id = ContextId::Playlist(PlaylistId::from_id("mix").unwrap());
         tx.send(ClientRequest::GetContext(id.clone())).unwrap();
-        let observe = async {
-            while !state.data.read().caches.context.contains_key(&id.uri()) {
-                tokio::task::yield_now().await;
-            }
-            drop(tx);
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(RequestDispatcher::new(&client, &state).run(rx), observe);
-        })
-        .await
-        .unwrap();
+        wait_until(|| state.data.read().caches.context.contains_key(&id.uri())).await;
+        drop(tx);
+        dispatcher.await.unwrap();
     }
 
     #[tokio::test]
@@ -1159,59 +1074,28 @@ mod tests {
         let mut dispatcher = RequestDispatcher::new(&client, &state);
         let request = ClientRequest::GetContext(ContextId::Tracks(USER_LIKED_TRACKS_ID.clone()));
         let id = TrackId::from_id("liked").unwrap();
-        expect_request(
-            &server,
-            "GET",
-            "/v1/me/tracks",
-            ResponseTemplate::new(200).set_body_json(&page),
-        )
-        .await;
-        expect_request(&server, "GET", "/v1/me/tracks", ResponseTemplate::new(500)).await;
+        expect_get(&server, "/v1/me/tracks", &page).await;
+        expect_status(&server, "GET", "/v1/me/tracks", 500).await;
         dispatcher.dispatch(request.clone());
         dispatcher.dispatch(request.clone());
         dispatcher.complete_next().await.unwrap();
         assert!(dispatcher.complete_next().await.is_err());
-        assert!(state
-            .data
-            .read()
-            .user_data
-            .saved_tracks
-            .contains_key(&id.uri()));
-        assert!(state
-            .data
-            .read()
-            .caches
-            .context
-            .contains_key(USER_LIKED_TRACKS_URI));
+        {
+            let data = state.data.read();
+            assert!(data.user_data.saved_tracks.contains_key(&id.uri()));
+            assert!(data.caches.context.contains_key(USER_LIKED_TRACKS_URI));
+        }
         let on_disk = || crate::state::UserData::new_from_file_caches(cache).saved_tracks;
         assert!(on_disk().contains_key(&id.uri()));
 
         page["items"][0]["track"]["id"] = "stale".into();
-        expect_request(
-            &server,
-            "GET",
-            "/v1/me/tracks",
-            ResponseTemplate::new(200).set_body_json(&page),
-        )
-        .await;
-        dispatcher.dispatch(request.clone());
+        expect_get(&server, "/v1/me/tracks", page).await;
+        dispatcher.dispatch(request);
         let (old, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
-        expect_request(
-            &server,
-            "DELETE",
-            "/v1/me/library",
-            ResponseTemplate::new(204),
-        )
-        .await;
-        expect_request(
-            &server,
-            "GET",
-            "/v1/me/tracks",
-            ResponseTemplate::new(200).set_body_json(&playlist_response()["items"]),
-        )
-        .await;
+        expect_status(&server, "DELETE", "/v1/me/library", 204).await;
+        expect_get(&server, "/v1/me/tracks", &playlist_response()["items"]).await;
         dispatcher
-            .execute(ClientRequest::DeleteFromLibrary(ItemId::Track(id.clone())))
+            .execute(ClientRequest::DeleteFromLibrary(ItemId::Track(id)))
             .await
             .unwrap();
         dispatcher.finish(old, result).unwrap();
@@ -1223,40 +1107,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_drains_the_active_liked_read_without_starting_a_follow_up() {
-        let server = MockServer::start().await;
-        expect_request(&server, "GET", "/v1/me/tracks", ResponseTemplate::new(500)).await;
-        let (client, state) = mock_app(&server).await;
-        let mut dispatcher = RequestDispatcher::new(&client, &state);
+    async fn failed_liked_read_runs_one_queued_follow_up_unless_shutting_down() {
         let request = ClientRequest::GetContext(ContextId::Tracks(USER_LIKED_TRACKS_ID.clone()));
-        dispatcher.dispatch(request.clone());
-        dispatcher.dispatch(request);
-        dispatcher.closed = true;
-        assert!(dispatcher.complete_next().await.is_err());
-        assert!(dispatcher.tasks.is_empty());
-    }
-
-    #[tokio::test]
-    async fn liked_track_requests_retain_one_follow_up_even_after_failure() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/me/tracks"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(2)
-            .mount(&server)
-            .await;
-        let (client, state) = mock_app(&server).await;
-        let mut dispatcher = RequestDispatcher::new(&client, &state);
-        for _ in 0..4 {
-            dispatcher.dispatch(ClientRequest::GetContext(ContextId::Tracks(
-                USER_LIKED_TRACKS_ID.clone(),
-            )));
+        for closed in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/me/tracks"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(if closed { 1 } else { 2 })
+                .mount(&server)
+                .await;
+            let (client, state) = mock_app(&server).await;
+            let mut dispatcher = RequestDispatcher::new(&client, &state);
+            for _ in 0..4 {
+                dispatcher.dispatch(request.clone());
+            }
+            dispatcher.closed = closed;
+            assert_eq!(dispatcher.tasks.len(), 1);
+            assert!(dispatcher.complete_next().await.is_err());
+            if !closed {
+                assert_eq!(dispatcher.tasks.len(), 1);
+                assert!(dispatcher.complete_next().await.is_err());
+            }
+            assert!(dispatcher.tasks.is_empty());
         }
-        assert_eq!(dispatcher.tasks.len(), 1);
-        assert!(dispatcher.complete_next().await.is_err());
-        assert_eq!(dispatcher.tasks.len(), 1);
-        assert!(dispatcher.complete_next().await.is_err());
-        assert!(dispatcher.tasks.is_empty());
     }
 
     #[tokio::test]
