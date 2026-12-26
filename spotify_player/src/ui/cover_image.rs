@@ -31,7 +31,7 @@ impl CoverImage {
             })
         } else {
             let protocol = picker
-                .new_protocol(img.clone(), area.into(), Resize::Fit(None))
+                .new_protocol(img.clone(), area.into(), Resize::Scale(None))
                 .context("encode cover image protocol")?;
             Ok(Self::Widget(Box::new(protocol)))
         }
@@ -96,4 +96,24 @@ fn write_iterm2(escape: &str, area: Rect) -> std::io::Result<()> {
     write!(out, "\x1b[{};{}H{escape}", area.y + 1, area.x + 1)?;
     out.write_all(b"\x1b8")?; // DEC restore cursor
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CoverImage;
+    use image::DynamicImage;
+    use ratatui::layout::{Rect, Size};
+    use ratatui_image::picker::Picker;
+
+    #[test]
+    fn small_cover_image_scales_to_fill_render_area() {
+        let picker = Picker::halfblocks();
+        let img = DynamicImage::new_rgb8(40, 40);
+        let area = Rect::new(0, 0, 10, 5);
+        let cover = CoverImage::new(&picker, &img, area).unwrap();
+        let CoverImage::Widget(protocol) = cover else {
+            panic!("expected widget protocol for halfblocks picker");
+        };
+        assert_eq!(protocol.size(), Size::new(10, 5));
+    }
 }

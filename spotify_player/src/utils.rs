@@ -35,7 +35,6 @@ fn album_image_url(images: &[rspotify::model::Image]) -> Option<&str> {
         .map(|image| image.url.as_str())
 }
 
-#[allow(dead_code)]
 pub fn get_episode_show_image_url(episode: &rspotify::model::FullEpisode) -> Option<&str> {
     if episode.show.images.is_empty() {
         None

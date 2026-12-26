@@ -203,6 +203,9 @@ fn split_rect_for_cover_img(
     image: Option<&image::DynamicImage>,
 ) -> (Rect, Rect) {
     let rows = rect.height.min(config.cover_img_width as u16);
+    if rows == 0 {
+        return (Rect::ZERO, rect);
+    }
     let columns = if config.cover_img_length == 0 {
         let available = ratatui::layout::Size::new(rect.width / 2, rows);
         // Reserve a square until the decoded image is available.
@@ -220,6 +223,9 @@ fn split_rect_for_cover_img(
     } else {
         config.cover_img_length as u16
     };
+    if columns == 0 {
+        return (Rect::ZERO, rect);
+    }
     let chunks = Layout::horizontal([Constraint::Length(columns), Constraint::Fill(0)])
         .spacing(1)
         .split(rect);
@@ -548,5 +554,33 @@ mod tests {
         config.cover_img_length = 15;
         let (cover, _) = split_rect_for_cover_img(area, &config, CELL, Some(&image));
         assert_eq!(cover.width, 15);
+    }
+
+    #[test]
+    fn empty_cover_dimensions_leave_full_width_for_metadata() {
+        let image = DynamicImage::new_rgb8(160, 160);
+        let zero_rows_config = AppConfig {
+            cover_img_width: 0,
+            cover_img_length: 0,
+            ..AppConfig::default()
+        };
+        let area = Rect::new(1, 1, 80, 5);
+        for img in [Some(&image), None] {
+            let (cover, metadata) = split_rect_for_cover_img(area, &zero_rows_config, CELL, img);
+            assert_eq!(cover, Rect::ZERO);
+            assert_eq!(metadata, area);
+        }
+
+        let default_config = AppConfig {
+            cover_img_width: 5,
+            cover_img_length: 0,
+            ..AppConfig::default()
+        };
+        for tight_area in [Rect::new(1, 1, 80, 0), Rect::new(1, 1, 1, 5)] {
+            let (cover, metadata) =
+                split_rect_for_cover_img(tight_area, &default_config, CELL, Some(&image));
+            assert_eq!(cover, Rect::ZERO);
+            assert_eq!(metadata, tight_area);
+        }
     }
 }
