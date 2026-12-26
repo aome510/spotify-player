@@ -476,7 +476,8 @@ fn split_rect_for_playback_window(state: &SharedState, rect: Rect) -> (Rect, Rec
         config::ProgressBarPosition::Bottom => 2,
         config::ProgressBarPosition::Right => 1,
     };
-    let playback_width = (playback_width + num_lines) as u16;
+    let playback_width =
+        u16::try_from(playback_width.saturating_add(num_lines)).unwrap_or(u16::MAX);
 
     match configs.app_config.layout.playback_window_position {
         config::Position::Top => {

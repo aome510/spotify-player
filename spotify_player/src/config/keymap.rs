@@ -431,6 +431,39 @@ impl KeymapConfig {
             .map(|action| (action.action, action.target))
     }
 
+    /// Validates that key sequences are unique within `keymaps`, unique within
+    /// `actions`, and that no action shares an exact key sequence with an
+    /// active command mapping.
+    pub fn validate(&self) -> Result<()> {
+        for (i, keymap) in self.keymaps.iter().enumerate() {
+            if self.keymaps[..i]
+                .iter()
+                .any(|prev| prev.key_sequence == keymap.key_sequence)
+            {
+                anyhow::bail!("Duplicate keymap for '{}'", keymap.key_sequence);
+            }
+        }
+        for (i, action) in self.actions.iter().enumerate() {
+            if self.actions[..i]
+                .iter()
+                .any(|prev| prev.key_sequence == action.key_sequence)
+            {
+                anyhow::bail!("Duplicate action keymap for '{}'", action.key_sequence);
+            }
+            if let Some(keymap) = self.keymaps.iter().find(|keymap| {
+                keymap.key_sequence == action.key_sequence && keymap.command != Command::None
+            }) {
+                anyhow::bail!(
+                    "Conflicting keymap for '{}': mapped to both command {:?} and action {:?}",
+                    action.key_sequence,
+                    keymap.command,
+                    action.action,
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// finds a command or action from a mapped key sequence
     pub fn find_command_or_action_from_key_sequence(
         &self,
@@ -481,5 +514,87 @@ impl From<&str> for KeySequence {
     /// representation of a `KeySequence`.
     fn from(s: &str) -> Self {
         Self::from_str(s).unwrap_or_else(|| panic!("invalid key sequence {s}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_keymap_validate_command_action_collisions() {
+        let mut config = KeymapConfig::default();
+        assert!(config.validate().is_ok());
+
+        // Prefix overlap (`g` vs `g a`) is allowed.
+        config.actions.push(ActionMap {
+            key_sequence: "g".into(),
+            target: ActionTarget::SelectedItem,
+            action: Action::GoToArtist,
+        });
+        assert!(config.validate().is_ok());
+
+        // Exact collision with an active command is rejected.
+        config.actions.push(ActionMap {
+            key_sequence: "n".into(),
+            target: ActionTarget::SelectedItem,
+            action: Action::GoToArtist,
+        });
+        let err = config
+            .validate()
+            .expect_err("expected collision error")
+            .to_string();
+        assert!(err.contains("'n'"), "unexpected error: {err}");
+        assert!(err.contains("NextTrack"), "unexpected error: {err}");
+        assert!(err.contains("GoToArtist"), "unexpected error: {err}");
+
+        // Unbinding the command with `Command::None` resolves the collision.
+        if let Some(keymap) = config
+            .keymaps
+            .iter_mut()
+            .find(|keymap| keymap.key_sequence == "n".into())
+        {
+            keymap.command = Command::None;
+        }
+        assert!(config.validate().is_ok());
+
+        // Duplicate entries within `keymaps` are rejected.
+        config.keymaps.push(Keymap {
+            key_sequence: "x".into(),
+            command: Command::NextTrack,
+        });
+        config.keymaps.push(Keymap {
+            key_sequence: "x".into(),
+            command: Command::PreviousTrack,
+        });
+        let err = config
+            .validate()
+            .expect_err("expected duplicate keymap error")
+            .to_string();
+        assert!(
+            err.contains("Duplicate keymap for 'x'"),
+            "unexpected: {err}"
+        );
+        config.keymaps.truncate(config.keymaps.len() - 2);
+
+        // Duplicate entries within `actions` are rejected.
+        config.actions.push(ActionMap {
+            key_sequence: "g B".into(),
+            target: ActionTarget::SelectedItem,
+            action: Action::GoToAlbum,
+        });
+        config.actions.push(ActionMap {
+            key_sequence: "g B".into(),
+            target: ActionTarget::SelectedItem,
+            action: Action::GoToArtist,
+        });
+        let err = config
+            .validate()
+            .expect_err("expected duplicate action error")
+            .to_string();
+        assert!(
+            err.contains("Duplicate action keymap for 'g B'"),
+            "unexpected: {err}"
+        );
     }
 }
