@@ -1123,7 +1123,7 @@ fn render_track_table(
         .enumerate()
         .map(|(id, t)| {
             if !visible_rows.contains(&id) {
-                return Row::new([""]);
+                return Row::default().height(1);
             }
 
             let track_no = match selected_index {
@@ -1303,7 +1303,7 @@ fn render_episode_table(
         .enumerate()
         .map(|(id, e)| {
             if !visible_rows.contains(&id) {
-                return Row::new([""]);
+                return Row::default().height(1);
             }
 
             let index_str = match selected_index {

@@ -212,10 +212,14 @@ mod tests {
         terminal
             .draw(|frame| {
                 let rect = frame.area();
-                let visible_rows = visible_table_rows(&mut state, len, rect);
+                let visible_rows = if only_visible {
+                    visible_table_rows(&mut state, len, rect)
+                } else {
+                    0..len
+                };
                 let rows = (0..len).map(|i| {
-                    if only_visible && !visible_rows.contains(&i) {
-                        Row::new([""])
+                    if !visible_rows.contains(&i) {
+                        Row::default().height(1)
                     } else {
                         Row::new([i.to_string()])
                     }
