@@ -62,6 +62,9 @@ enum PlayerEvent {
     EndOfTrack {
         playable_id: PlayableId<'static>,
     },
+    VolumeChanged {
+        volume_percent: u8,
+    },
 }
 
 impl PlayerEvent {
@@ -89,6 +92,9 @@ impl PlayerEvent {
             ],
             PlayerEvent::EndOfTrack { playable_id } => {
                 vec!["EndOfTrack".to_string(), playable_id.uri()]
+            }
+            PlayerEvent::VolumeChanged { volume_percent } => {
+                vec!["VolumeChanged".to_string(), volume_percent.to_string()]
             }
         }
     }
@@ -132,6 +138,9 @@ impl PlayerEvent {
             }),
             player::PlayerEvent::EndOfTrack { track_id, .. } => Some(PlayerEvent::EndOfTrack {
                 playable_id: spotify_id_to_playable_id(&track_id)?,
+            }),
+            player::PlayerEvent::VolumeChanged { volume } => Some(PlayerEvent::VolumeChanged {
+                volume_percent: (f64::from(volume) * 100.0 / f64::from(u16::MAX)).round() as u8,
             }),
             _ => None,
         })
@@ -271,26 +280,18 @@ pub async fn new_connection(
                         tracing::info!("Got a new player event: {event:?}");
                         match event {
                             PlayerEvent::Playing { .. } => {
-                                let mut player = state.player.write();
-                                if let Some(playback) = player.buffered_playback.as_mut() {
-                                    playback.is_playing = true;
-                                }
                                 if let Some(ref bands) = state.vis_bands {
                                     bands.lock().is_active = true;
                                 }
                             }
                             PlayerEvent::Paused { .. } => {
-                                let mut player = state.player.write();
-                                if let Some(playback) = player.buffered_playback.as_mut() {
-                                    playback.is_playing = false;
-                                }
                                 if let Some(ref bands) = state.vis_bands {
                                     bands.lock().is_active = false;
                                 }
                             }
                             _ => {}
                         }
-                        client.update_playback_non_blocking(&state);
+                        state.playback_changed.notify_one();
 
                         // execute a player event hook command
                         if let Some(ref cmd) = configs.app_config.player_event_hook_command {

@@ -1,12 +1,12 @@
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::{collections::HashMap, path::Path};
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::LazyLock;
 
 use super::model::{
-    Album, Artist, Category, Context, ContextId, Id, Playlist, PlaylistFolderItem,
-    PlaylistFolderNode, SearchResults, Show, Track,
+    Album, Artist, Category, Context, ContextId, Id, Item, ItemId, Playlist, PlaylistFolderItem,
+    PlaylistFolderNode, SearchResults, Show, Track, TrackId,
 };
 use super::Lyrics;
 
@@ -20,6 +20,12 @@ pub enum FileCacheKey {
     SavedShows,
     SavedAlbums,
     SavedTracks,
+}
+
+impl FileCacheKey {
+    pub fn path(self, cache_folder: &Path) -> std::path::PathBuf {
+        cache_folder.join(format!("{self:?}_cache.json"))
+    }
 }
 
 /// default time-to-live cache duration
@@ -119,6 +125,24 @@ impl MemoryCaches {
 }
 
 impl AppData {
+    pub fn remove_playlist_track(&mut self, uri: &str, track: &TrackId<'_>) {
+        if let Some(Context::Playlist { tracks, .. }) = self.caches.context.get_mut(uri) {
+            tracks.retain(|t| t.id != *track);
+        }
+    }
+
+    pub fn reorder_playlist(&mut self, uri: &str, from: usize, to: usize, length: usize) {
+        if let Some(Context::Playlist { tracks, .. }) = self.caches.context.get_mut(uri) {
+            if length != 1 || from >= tracks.len() || to >= tracks.len() {
+                tracing::warn!(%uri, "Cannot apply playlist reorder to cached tracks; invalidating context");
+                self.caches.context.remove(uri);
+                return;
+            }
+            let track = tracks.remove(from);
+            tracks.insert(to, track);
+        }
+    }
+
     pub fn new(cache_folder: &Path) -> Self {
         Self {
             user_data: UserData::new_from_file_caches(cache_folder),
@@ -161,6 +185,35 @@ impl AppData {
 }
 
 impl UserData {
+    pub fn add(&mut self, item: Item) {
+        match item {
+            Item::Track(track) => {
+                self.saved_tracks.insert(track.id.uri(), track);
+            }
+            Item::Album(album) => self.saved_albums.insert(0, album),
+            Item::Artist(artist) => self.followed_artists.insert(0, artist),
+            Item::Playlist(playlist) => self
+                .playlists
+                .insert(0, PlaylistFolderItem::Playlist(playlist)),
+            Item::Show(show) => self.saved_shows.insert(0, show),
+        }
+    }
+
+    pub fn remove(&mut self, id: &ItemId) {
+        match id {
+            ItemId::Track(id) => {
+                self.saved_tracks.remove(&id.uri());
+            }
+            ItemId::Album(id) => self.saved_albums.retain(|a| a.id != *id),
+            ItemId::Artist(id) => self.followed_artists.retain(|a| a.id != *id),
+            ItemId::Playlist(id) => self.playlists.retain(|item| match item {
+                PlaylistFolderItem::Playlist(p) => p.id != *id,
+                PlaylistFolderItem::Folder(_) => true,
+            }),
+            ItemId::Show(id) => self.saved_shows.retain(|s| s.id != *id),
+        }
+    }
+
     /// Construct a new user data based on file caches
     pub fn new_from_file_caches(cache_folder: &Path) -> Self {
         Self {
@@ -257,17 +310,16 @@ pub fn store_data_into_file_cache<T: Serialize>(
     cache_folder: &Path,
     data: &T,
 ) -> std::io::Result<()> {
-    let path = cache_folder.join(format!("{key:?}_cache.json"));
-    let f = BufWriter::new(std::fs::File::create(path)?);
-    serde_json::to_writer(f, data)?;
-    Ok(())
+    let mut writer = BufWriter::new(std::fs::File::create(key.path(cache_folder))?);
+    serde_json::to_writer(&mut writer, data)?;
+    writer.flush()
 }
 
 pub fn load_data_from_file_cache<T>(key: FileCacheKey, cache_folder: &Path) -> Option<T>
 where
     T: DeserializeOwned,
 {
-    let path = cache_folder.join(format!("{key:?}_cache.json"));
+    let path = key.path(cache_folder);
     if path.exists() {
         tracing::info!("Loading {key:?} data from {}...", path.display());
         let f = BufReader::new(std::fs::File::open(path).expect("path exists"));

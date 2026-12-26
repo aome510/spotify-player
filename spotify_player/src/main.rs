@@ -137,10 +137,11 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
     let client = client::AppClient::new()
         .await
         .context("construct app client")?;
-    client
+    let playback_init = client
         .new_session(Some(state), true)
         .await
         .context("initialize new Spotify session")?;
+    client_pub.send(client::ClientRequest::InitializePlayback(playback_init))?;
 
     // request user data
     client_pub.send(client::ClientRequest::GetCurrentUser)?;
@@ -160,27 +161,20 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
     tokio::task::spawn({
         let client = client.clone();
         let state = state.clone();
+        let client_pub = client_pub.clone();
         async move {
-            cli::start_socket(&client, Some(&state), None).await;
+            cli::start_socket(&client, Some((&state, &client_pub)), None).await;
         }
     });
 
-    // client event handler task
+    // client dispatcher and session watcher
     tokio::task::spawn({
         let state = state.clone();
         let client = client.clone();
         async move {
-            client::start_client_handler(&state, &client, &client_sub).await;
-        }
-    });
-
-    // background task that detects an invalidated session and reconnects,
-    // independent of any incoming client request
-    tokio::task::spawn({
-        let state = state.clone();
-        let client = client.clone();
-        async move {
-            client::start_session_watcher(state, client).await;
+            client::RequestDispatcher::new(&client, &state)
+                .run(client_sub)
+                .await;
         }
     });
 

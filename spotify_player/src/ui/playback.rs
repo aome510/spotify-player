@@ -115,8 +115,8 @@ pub fn render_playback_window(
                 }
             };
 
-            if let Some(ref playback) = player.buffered_playback {
-                let playback_text = construct_playback_text(ui, state, item, playback);
+            if let Some(metadata) = player.playback_metadata() {
+                let playback_text = construct_playback_text(ui, state, item, &metadata);
                 let playback_desc = Paragraph::new(playback_text);
                 frame.render_widget(playback_desc, metadata_rect);
             }

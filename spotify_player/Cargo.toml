@@ -14,6 +14,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "string"] }
 config_parser2 = "0.1.7"
 crossterm = "0.29.0"
+derive_more = { version = "2.1.1", features = ["debug"] }
 dirs-next = "2.0.0"
 # Fork of librespot: https://github.com/aome510/librespot/tree/spotify-player
 librespot-connect = { package = "spotify-player-librespot-connect", version = "0.8.1", optional = true }

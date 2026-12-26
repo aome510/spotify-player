@@ -2,7 +2,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use rspotify::model::{Id, PlayableItem};
-use tracing::Instrument;
 
 use crate::{
     config,
@@ -20,43 +19,38 @@ struct PlayerEventHandlerState {
     last_queue_refresh: Option<(String, Instant)>,
 }
 
-/// starts the client's request handler
-pub async fn start_client_handler(
-    state: &SharedState,
-    client: &super::AppClient,
-    client_sub: &flume::Receiver<ClientRequest>,
-) {
-    while let Ok(request) = client_sub.recv_async().await {
-        let state = state.clone();
-        let client = client.clone();
-        let span = tracing::info_span!("client_request", request = ?request);
-
-        tokio::task::spawn(
-            async move {
-                if let Err(err) = client.handle_request(&state, request).await {
-                    tracing::error!("Failed to handle client request: {err:#}");
-                }
-            }
-            .instrument(span),
-        );
-    }
-}
-
 /// Interval between background session-validity checks.
 const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CONTEXT_REFRESH_THROTTLE: Duration = Duration::from_secs(5);
 const QUEUE_REFRESH_THROTTLE: Duration = Duration::from_secs(5);
 
-pub async fn start_session_watcher(state: SharedState, client: super::AppClient) {
+pub(super) async fn wait_for_reconnect(
+    state: &SharedState,
+    client: &super::AppClient,
+) -> super::PlaybackInit {
     let mut interval = tokio::time::interval(SESSION_CHECK_INTERVAL);
     // If a check ever runs long (e.g. a slow reconnect), skip missed ticks
     // rather than firing them back-to-back.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        interval.tick().await;
-        if let Err(err) = client.check_valid_session(&state).await {
-            tracing::error!("Failed to check/reconnect the client's session: {err:#}");
+        #[cfg(feature = "streaming")]
+        let restart = tokio::select! {
+            () = state.restart_integrated_client.notified() => true,
+            _ = interval.tick() => false,
+        };
+        #[cfg(not(feature = "streaming"))]
+        let restart = {
+            interval.tick().await;
+            false
+        };
+        if !restart && !client.spotify.session().await.is_invalid() {
+            continue;
+        }
+        tracing::info!(restart, "Creating a new Spotify session");
+        match client.new_session(Some(state), false).await {
+            Ok(init) => return init,
+            Err(err) => tracing::error!("Failed to reconnect the client's session: {err:#}"),
         }
     }
 }
@@ -67,10 +61,8 @@ fn handle_playback_change_event(
     handler_state: &mut PlayerEventHandlerState,
 ) -> anyhow::Result<()> {
     let player = state.player.read();
-    let (Some(playback), Some(item)) = (
-        player.buffered_playback.as_ref(),
-        player.currently_playing(),
-    ) else {
+    let (Some(playback), Some(item)) = (player.playback.as_ref(), player.currently_playing())
+    else {
         return Ok(());
     };
     let (duration, name) = match item {
@@ -262,7 +254,7 @@ pub fn start_player_event_watcher(state: &SharedState, client_pub: &flume::Sende
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{PlaybackMetadata, State};
+    use crate::state::State;
     use rspotify::model::{CurrentUserQueue, TrackId};
     use std::sync::Arc;
 
@@ -276,9 +268,7 @@ mod tests {
             last_queue_refresh: None,
         };
         let playback = crate::client::tests::local_playback();
-        state.player.write().buffered_playback = Some(PlaybackMetadata::from_playback(&playback));
-        state.player.write().playback = Some(playback);
-        state.player.write().playback_last_updated_time = Some(Instant::now());
+        state.player.write().apply_playback(Some(playback));
         (state, handler)
     }
 

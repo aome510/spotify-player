@@ -3,6 +3,16 @@ use super::model::{
 };
 use super::queue::CustomQueue;
 
+#[derive(Clone, Copy)]
+pub enum PlaybackUpdate {
+    Playing(bool),
+    Seek(chrono::Duration),
+    Volume(u32),
+    Mute(u32),
+    Repeat(rspotify::model::RepeatState),
+    Shuffle(bool),
+}
+
 /// Player state
 #[derive(Default, Debug)]
 pub struct PlayerState {
@@ -10,9 +20,8 @@ pub struct PlayerState {
 
     pub playback: Option<rspotify::model::CurrentPlaybackContext>,
     pub playback_last_updated_time: Option<std::time::Instant>,
-    /// A buffered state to speedup the feedback of playback metadata update to user
-    // Related issue: https://github.com/aome510/spotify-player/issues/109
-    pub buffered_playback: Option<PlaybackMetadata>,
+    /// Spotify reports zero volume but doesn't remember the volume to restore.
+    pub mute_state: Option<u32>,
 
     pub queue: Option<rspotify::model::CurrentUserQueue>,
 
@@ -26,34 +35,78 @@ pub struct PlayerState {
 }
 
 impl PlayerState {
-    /// Get the current playback
-    ///
-    /// # Note
-    /// Because playback metadata stored inside the player state is buffered,
-    /// the returned playback is estimated based on the available data.
-    pub fn current_playback(&self) -> Option<rspotify::model::CurrentPlaybackContext> {
-        let mut playback = self.playback.clone()?;
+    pub fn playback_metadata(&self) -> Option<PlaybackMetadata> {
+        let mut metadata = PlaybackMetadata::from_playback(self.playback.as_ref()?);
+        metadata.mute_state = self.mute_state;
+        metadata.volume = self.mute_state.or(metadata.volume);
+        metadata.progress = self.playback_progress();
+        Some(metadata)
+    }
 
-        // update the playback's progress based on the `playback_last_updated_time`
-        playback.progress = playback.progress.map(|d| {
-            d + if playback.is_playing {
-                chrono::Duration::from_std(self.playback_last_updated_time.unwrap().elapsed())
-                    .unwrap()
-            } else {
-                chrono::Duration::zero()
+    pub fn apply_player_update(&mut self, update: PlaybackUpdate) {
+        let progress = self.playback_progress();
+        let Some(playback) = self.playback.as_mut() else {
+            return;
+        };
+        match update {
+            PlaybackUpdate::Playing(playing) => {
+                playback.progress = progress;
+                playback.is_playing = playing;
+                self.playback_last_updated_time = Some(std::time::Instant::now());
             }
-        });
+            PlaybackUpdate::Seek(position) => {
+                playback.progress = Some(position);
+                self.playback_last_updated_time = Some(std::time::Instant::now());
+            }
+            PlaybackUpdate::Volume(volume) => {
+                playback.device.volume_percent = Some(volume);
+                self.mute_state = None;
+            }
+            PlaybackUpdate::Mute(volume) => {
+                playback.device.volume_percent = Some(0);
+                self.mute_state = Some(volume);
+            }
+            PlaybackUpdate::Repeat(repeat) => playback.repeat_state = repeat,
+            PlaybackUpdate::Shuffle(shuffle) => playback.shuffle_state = shuffle,
+        }
+    }
 
-        // update the playback's metadata based on the `buffered_playback` metadata
-        if let Some(ref p) = self.buffered_playback {
-            playback.device.name.clone_from(&p.device_name);
-            playback.device.id.clone_from(&p.device_id);
-            playback.is_playing = p.is_playing;
-            playback.device.volume_percent = p.volume;
-            playback.repeat_state = p.repeat_state;
-            playback.shuffle_state = p.shuffle_state;
+    /// Apply a server snapshot and report whether to load metadata for a new item.
+    pub fn apply_playback(
+        &mut self,
+        playback: Option<rspotify::model::CurrentPlaybackContext>,
+    ) -> bool {
+        fn name(playback: Option<&rspotify::model::CurrentPlaybackContext>) -> &str {
+            use rspotify::model::PlayableItem;
+            match playback.and_then(|p| p.item.as_ref()) {
+                Some(PlayableItem::Track(track)) => &track.name,
+                Some(PlayableItem::Episode(episode)) => &episode.name,
+                Some(PlayableItem::Unknown(_)) | None => "",
+            }
         }
 
+        let current = name(playback.as_ref());
+        let changed = !current.is_empty() && current != name(self.playback.as_ref());
+        let still_muted =
+            self.playback
+                .as_ref()
+                .zip(playback.as_ref())
+                .is_some_and(|(old, new)| {
+                    new.device.volume_percent == Some(0)
+                        && old.device.id == new.device.id
+                        && (old.device.id.is_some() || old.device.name == new.device.name)
+                });
+        if !still_muted {
+            self.mute_state = None;
+        }
+        self.playback = playback;
+        self.playback_last_updated_time = Some(std::time::Instant::now());
+        changed
+    }
+
+    pub fn current_playback(&self) -> Option<rspotify::model::CurrentPlaybackContext> {
+        let mut playback = self.playback.clone()?;
+        playback.progress = self.playback_progress();
         Some(playback)
     }
 
@@ -62,21 +115,13 @@ impl PlayerState {
     }
 
     pub fn playback_progress(&self) -> Option<chrono::Duration> {
-        match self.playback {
-            None => None,
-            Some(ref playback) => {
-                let progress = playback.progress?
-                    + if playback.is_playing {
-                        chrono::Duration::from_std(
-                            self.playback_last_updated_time.unwrap().elapsed(),
-                        )
-                        .ok()?
-                    } else {
-                        chrono::Duration::zero()
-                    };
-                Some(progress)
-            }
+        let playback = self.playback.as_ref()?;
+        if !playback.is_playing {
+            return playback.progress;
         }
+        let elapsed =
+            chrono::Duration::from_std(self.playback_last_updated_time?.elapsed()).ok()?;
+        playback.progress?.checked_add(&elapsed)
     }
 
     pub fn playing_context_id(&self) -> Option<ContextId> {

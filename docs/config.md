@@ -82,10 +82,10 @@ spotify_player -o device.volume=80 -o theme=dracula
 
 ### Notes
 
-- By default, `spotify-player` uses [ncspot](https://github.com/hrkfdn/ncspot)'s client ID for compatibility with Spotify's API. When a custom `client_id` is configured, most requests use it first. `spotify-player` retries `4xx` responses once with a separately authenticated ncspot fallback client, except for `404 Not Found` responses from `/me/player` and its subpaths. Each Web API token is stored as `<client_id>_token.json`, so changing `client_id` selects a different cache instead of reusing a token issued to another client. The ncspot client, whether default or fallback, always uses `http://127.0.0.1:8989/ncspot_login`, while `login_redirect_uri` applies to the custom client and the librespot login. See the [Authentication section of the README](../README.md#authentication) for details.
-- The custom client has no request middleware. For ncspot requests, `spotify-player` stores `Retry-After` durations globally and retries GET requests up to `api_rate_limit_retries` times. New ncspot GET requests wait for an active `Retry-After` period, while mutation requests are never delayed or retried by the middleware.
+- After changing `client_id`, run `spotify_player authenticate` to refresh the tokens. See [Authentication](../README.md#authentication) for details on client IDs and fallback access.
+- `api_rate_limit_retries` applies only to rate-limited ncspot GET requests. See [Client ID and rate limits](../README.md#client-id-and-rate-limits).
 - `ap_port` and `proxy` are passed to Librespot for session configuration. Librespot uses its defaults if unset.
-- Setting a positive `app_refresh_duration_in_ms` increases API usage and may trigger rate limits. By default, `playback_refresh_duration_in_ms=0` refreshes playback only on events or commands.
+- A positive `playback_refresh_duration_in_ms` enables periodic polling and may trigger rate limits. The default (`0`) disables only periodic polling, not [other playback refreshes](../README.md#playback-commands-and-refreshes).
 - `enable_streaming` accepts `Always`, `Never`, or `DaemonOnly`. For backward compatibility, `true`/`false` are also accepted.
 - `border_type`, `progress_bar_type`, and `progress_bar_position` accept only the values listed in the table above.
 - `explicit_icon` can be set to any Unicode character or an empty string to disable explicit markers.
@@ -105,6 +105,7 @@ A player event is represented as a list of arguments with either of the followin
 - `"Playing" TRACK_ID POSITION_MS`
 - `"Paused" TRACK_ID POSITION_MS`
 - `"EndOfTrack" TRACK_ID`
+- `"VolumeChanged" VOLUME_PERCENT` (integrated player volume, rounded to an integer from `0` to `100`)
 
 **Note**: If `args` is specified, these arguments precede the event arguments.
 
@@ -126,6 +127,7 @@ case "$1" in
     "Playing") echo "command: $1, track_id: $2, position_ms: $3" >> /tmp/log.txt ;;
     "Paused") echo "command: $1, track_id: $2, position_ms: $3" >> /tmp/log.txt ;;
     "EndOfTrack") echo "command: $1, track_id: $2" >> /tmp/log.txt ;;
+    "VolumeChanged") echo "command: $1, volume: $2%" >> /tmp/log.txt ;;
 esac
 ```
 

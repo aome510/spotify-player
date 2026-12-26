@@ -1,5 +1,7 @@
+use anyhow::Result;
+
 use crate::state::{
-    AlbumId, Category, ContextId, Item, ItemId, PlayableId, Playback, PlaylistId, TrackId,
+    AlbumId, Category, ContextId, Item, ItemId, PlayableId, Playback, PlaylistId, TrackId, UserId,
 };
 
 #[derive(Clone, Debug)]
@@ -11,15 +13,17 @@ pub enum PlayerRequest {
     Pause,
     ResumePause,
     SeekTrack(chrono::Duration),
+    SeekBy(chrono::Duration),
     Repeat,
     Shuffle,
     Volume(u8),
+    ChangeVolume(i32),
     ToggleMute,
-    TransferPlayback(String, bool),
+    TransferPlayback(String),
     StartPlayback(Playback, Option<bool>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, derive_more::Debug)]
 /// A request to the client
 pub enum ClientRequest {
     GetCurrentUser,
@@ -47,13 +51,18 @@ pub enum ClientRequest {
     AddToLibrary(Item),
     DeleteFromLibrary(ItemId),
     Player(PlayerRequest),
+    Connect {
+        device_id: String,
+        #[debug(skip)]
+        reply: flume::Sender<Result<()>>,
+    },
+    InitializePlayback(super::PlaybackInit),
     GetCurrentUserQueue,
     GetLyrics {
         track_id: TrackId<'static>,
     },
-    #[cfg(feature = "streaming")]
-    RestartIntegratedClient,
     CreatePlaylist {
+        user_id: Option<UserId<'static>>,
         playlist_name: String,
         public: bool,
         collab: bool,

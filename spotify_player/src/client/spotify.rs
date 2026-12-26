@@ -9,6 +9,7 @@ use rspotify::{
 use serde_json::Value;
 use std::{fmt, sync::Arc};
 
+use super::middleware::SpotifyApiMiddleware;
 use crate::token;
 
 #[derive(Clone, Default)]
@@ -50,8 +51,15 @@ impl Spotify {
         }
     }
 
-    pub async fn set_session(&self, session: Session) {
-        *self.session.lock().await = Some(session);
+    /// Return the retired device ID, even if its session has already become invalid.
+    pub async fn set_session(&self, session: Session) -> Option<String> {
+        let mut current = self.session.lock().await;
+        let retired_device_id = current
+            .as_ref()
+            .filter(|old| old.device_id() != session.device_id())
+            .map(|old| old.device_id().to_string());
+        *current = Some(session);
+        retired_device_id
     }
 
     pub async fn session(&self) -> Session {
@@ -235,6 +243,13 @@ impl WebApiClient {
                 .map(ToString::to_string)
                 .collect(),
         }
+    }
+
+    pub(super) fn with_ncspot_middleware(mut self, max_retries: usize) -> anyhow::Result<Self> {
+        let ncspot = self.fallback.as_mut().unwrap_or(&mut self.primary);
+        let middleware = SpotifyApiMiddleware::new(&ncspot.get_config().api_base_url, max_retries)?;
+        ncspot.0 = ncspot.0.clone().with_middleware(middleware);
+        Ok(self)
     }
 
     pub fn with_ncspot_only_get_endpoints(

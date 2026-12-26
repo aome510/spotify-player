@@ -123,45 +123,21 @@ pub fn start_event_watcher(
 
     controls.attach(move |e| {
         tracing::info!("Got a media control event: {e:?}");
-        match e {
-            MediaControlEvent::Play => {
-                client_pub
-                    .send(ClientRequest::Player(PlayerRequest::Resume))
-                    .unwrap_or_default();
-            }
-            MediaControlEvent::Pause => {
-                client_pub
-                    .send(ClientRequest::Player(PlayerRequest::Pause))
-                    .unwrap_or_default();
-            }
-            MediaControlEvent::Toggle => {
-                client_pub
-                    .send(ClientRequest::Player(PlayerRequest::ResumePause))
-                    .unwrap_or_default();
-            }
+        let command = match e {
+            MediaControlEvent::Play => PlayerRequest::Resume,
+            MediaControlEvent::Pause => PlayerRequest::Pause,
+            MediaControlEvent::Toggle => PlayerRequest::ResumePause,
             MediaControlEvent::SetPosition(MediaPosition(dur)) => {
-                if let Ok(dur) = chrono::Duration::from_std(dur) {
-                    client_pub
-                        .send(ClientRequest::Player(PlayerRequest::SeekTrack(dur)))
-                        .unwrap_or_default();
-                }
+                let Ok(position) = chrono::Duration::from_std(dur) else {
+                    tracing::warn!("Invalid media control seek position: {dur:?}");
+                    return;
+                };
+                PlayerRequest::SeekTrack(position)
             }
-            MediaControlEvent::Next => {
-                client_pub
-                    .send(ClientRequest::Player(PlayerRequest::NextTrack))
-                    .unwrap_or_default();
-            }
-            MediaControlEvent::Previous => {
-                client_pub
-                    .send(ClientRequest::Player(PlayerRequest::PreviousTrack))
-                    .unwrap_or_default();
-            }
+            MediaControlEvent::Next => PlayerRequest::NextTrack,
+            MediaControlEvent::Previous => PlayerRequest::PreviousTrack,
             MediaControlEvent::SetVolume(volume) => {
-                client_pub
-                    .send(ClientRequest::Player(PlayerRequest::Volume(
-                        (volume * 100.0).round() as u8,
-                    )))
-                    .unwrap_or_default();
+                PlayerRequest::Volume((volume * 100.0).round() as u8)
             }
             MediaControlEvent::OpenUri(uri) => {
                 let mut split = uri.split(':');
@@ -189,16 +165,13 @@ pub fn start_event_watcher(
                     }),
                     _ => None,
                 };
-                if let Some(playback) = playback {
-                    client_pub
-                        .send(ClientRequest::Player(PlayerRequest::StartPlayback(
-                            playback, None,
-                        )))
-                        .unwrap_or_default();
-                }
+                let Some(playback) = playback else { return };
+                PlayerRequest::StartPlayback(playback, None)
             }
-
-            _ => {}
+            _ => return,
+        };
+        if let Err(err) = client_pub.send(ClientRequest::Player(command)) {
+            tracing::error!("Failed to send media control request: {err:#}");
         }
     })?;
     // For some reason, on startup, media playback needs to be initialized with `Playing`

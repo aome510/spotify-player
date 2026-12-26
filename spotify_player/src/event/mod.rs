@@ -1,5 +1,3 @@
-use std::ops::Mul;
-
 use crate::{
     client::{ClientRequest, PlayerRequest},
     command::{
@@ -69,45 +67,34 @@ fn handle_mouse_event(
 ) -> Result<()> {
     tracing::debug!("Handling mouse event: {event:?}");
 
-    let enable_scroll = config::get_config().app_config.enable_mouse_scroll_volume;
+    let configs = &config::get_config().app_config;
+    let enable_scroll = configs.enable_mouse_scroll_volume;
+    let step = i32::from(configs.volume_scroll_step);
 
     match event.kind {
         crossterm::event::MouseEventKind::ScrollUp if enable_scroll => {
-            let step = config::get_config().app_config.volume_scroll_step;
-            if let Some(ref playback) = state.player.read().buffered_playback {
-                if let Some(volume) = playback.volume {
-                    let new_volume = std::cmp::min(volume as u8 + step, 100);
-                    client_pub.send(ClientRequest::Player(PlayerRequest::Volume(new_volume)))?;
-                }
-            }
+            client_pub.send(ClientRequest::Player(PlayerRequest::ChangeVolume(step)))?;
         }
         crossterm::event::MouseEventKind::ScrollDown if enable_scroll => {
-            let step = config::get_config().app_config.volume_scroll_step;
-            if let Some(ref playback) = state.player.read().buffered_playback {
-                if let Some(volume) = playback.volume {
-                    let new_volume = (volume as u8).saturating_sub(step);
-                    client_pub.send(ClientRequest::Player(PlayerRequest::Volume(new_volume)))?;
-                }
-            }
+            client_pub.send(ClientRequest::Player(PlayerRequest::ChangeVolume(-step)))?;
         }
         // a left click event
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             let rect = state.ui.lock().playback_progress_bar_rect;
             if event.row == rect.y && event.column >= rect.x && event.column < rect.x + rect.width {
-                // calculate the seek position (in ms) based on the mouse click position,
-                // the progress bar's width and the track's duration (in ms)
-                let player = state.player.read();
-                let duration = match player.currently_playing() {
-                    Some(rspotify::model::PlayableItem::Track(track)) => Some(track.duration),
-                    Some(rspotify::model::PlayableItem::Episode(episode)) => Some(episode.duration),
-                    Some(rspotify::model::PlayableItem::Unknown(_)) | None => None,
-                };
+                let duration = state
+                    .player
+                    .read()
+                    .playback_metadata()
+                    .and_then(|p| p.duration);
                 if let Some(duration) = duration {
-                    let position_ms = (duration.num_milliseconds())
-                        * i64::from(event.column - rect.x)
+                    let ms = duration
+                        .num_milliseconds()
+                        .checked_mul(i64::from(event.column - rect.x))
+                        .context("invalid track duration")?
                         / i64::from(rect.width);
                     client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
-                        chrono::Duration::try_milliseconds(position_ms).unwrap(),
+                        chrono::Duration::milliseconds(ms),
                     )))?;
                 }
             }
@@ -118,7 +105,7 @@ fn handle_mouse_event(
 }
 
 // Handle a terminal key pressed event
-fn handle_key_event(
+pub(crate) fn handle_key_event(
     event: crossterm::event::KeyEvent,
     client_pub: &flume::Sender<ClientRequest>,
     state: &SharedState,
@@ -597,45 +584,24 @@ fn handle_global_command(
             client_pub.send(ClientRequest::Player(PlayerRequest::Shuffle))?;
         }
         Command::VolumeChange { offset } => {
-            if let Some(ref playback) = state.player.read().buffered_playback {
-                if let Some(volume) = playback.volume {
-                    let volume = std::cmp::min(volume as i32 + offset, 100_i32);
-                    client_pub.send(ClientRequest::Player(PlayerRequest::Volume(volume as u8)))?;
-                }
-            }
+            client_pub.send(ClientRequest::Player(PlayerRequest::ChangeVolume(offset)))?;
         }
         Command::Mute => {
             client_pub.send(ClientRequest::Player(PlayerRequest::ToggleMute))?;
         }
         Command::SeekStart => {
             client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
-                chrono::TimeDelta::try_seconds(0).unwrap(),
+                chrono::Duration::zero(),
             )))?;
         }
-        Command::SeekForward { duration } => {
+        Command::SeekForward { duration } | Command::SeekBackward { duration } => {
             let repeats: u16 = count.unwrap_or(1) as u16;
-            if let Some(progress) = state.player.read().playback_progress() {
-                let duration = duration
-                    .unwrap_or(config::get_config().app_config.seek_duration_secs)
-                    .mul(repeats);
-                client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
-                    progress + chrono::Duration::try_seconds(i64::from(duration)).unwrap(),
-                )))?;
+            let seconds = duration.unwrap_or(config::get_config().app_config.seek_duration_secs);
+            let mut delta = chrono::Duration::seconds(i64::from(seconds) * i64::from(repeats));
+            if matches!(command, Command::SeekBackward { .. }) {
+                delta = -delta;
             }
-        }
-        Command::SeekBackward { duration } => {
-            let repeats: u16 = count.unwrap_or(1) as u16;
-            if let Some(progress) = state.player.read().playback_progress() {
-                let duration = duration
-                    .unwrap_or(config::get_config().app_config.seek_duration_secs)
-                    .mul(repeats);
-                client_pub.send(ClientRequest::Player(PlayerRequest::SeekTrack(
-                    std::cmp::max(
-                        chrono::Duration::zero(),
-                        progress - chrono::Duration::try_seconds(i64::from(duration)).unwrap(),
-                    ),
-                )))?;
-            }
+            client_pub.send(ClientRequest::Player(PlayerRequest::SeekBy(delta)))?;
         }
         Command::OpenCommandHelp => {
             ui.new_page(PageState::CommandHelp { scroll_offset: 0 });
@@ -855,7 +821,7 @@ fn handle_global_command(
         }
         #[cfg(feature = "streaming")]
         Command::RestartIntegratedClient => {
-            client_pub.send(ClientRequest::RestartIntegratedClient)?;
+            state.restart_integrated_client.notify_one();
         }
         Command::FocusNextWindow => {
             if !ui.has_focused_popup() {
@@ -911,4 +877,55 @@ fn handle_global_command(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn mouse_seek_requires_duration_and_reports_send_failures() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    config::init_test_config();
+    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+    let (tx, rx) = flume::unbounded();
+    state.ui.lock().playback_progress_bar_rect = ratatui::layout::Rect::new(0, 0, 10, 1);
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 5,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(click, &tx, &state).unwrap();
+    assert!(rx.is_empty());
+    let playback = crate::client::tests::local_playback();
+    state.player.write().apply_playback(Some(playback));
+    drop(rx);
+    assert!(handle_mouse_event(click, &tx, &state).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn relative_controls_queue_without_playback_and_consume_the_key_sequence_and_count() {
+    config::init_test_config();
+    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+    let (tx, rx) = flume::unbounded();
+    for key in ['>', '<', '+', '-'] {
+        for c in ['5', key] {
+            handle_key_event(KeyCode::Char(c).into(), &tx, &state).unwrap();
+        }
+        let ui = state.ui.lock();
+        assert_eq!(ui.count_prefix, None);
+        assert!(ui.input_key_sequence.keys.is_empty());
+    }
+    for seconds in [25, -25] {
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::Player(PlayerRequest::SeekBy(delta))
+                if delta == chrono::Duration::seconds(seconds)
+        ));
+    }
+    for offset in [5, -5] {
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::Player(PlayerRequest::ChangeVolume(value)) if value == offset
+        ));
+    }
 }

@@ -13,7 +13,7 @@ use tracing::Instrument;
 
 use crate::{
     cli::Request,
-    client::{AppClient, PlayerRequest},
+    client::{AppClient, ClientRequest, PlayerRequest},
     config::{self, get_cache_folder_path},
     state::{
         AlbumId, ArtistId, Context, ContextId, Id, PlayableId, Playback, PlaybackMetadata,
@@ -30,9 +30,11 @@ use super::{
     Response, Serialize, MAX_REQUEST_SIZE,
 };
 
+type RunningApp<'a> = (&'a SharedState, &'a flume::Sender<ClientRequest>);
+
 pub async fn start_socket(
     client: &AppClient,
-    state: Option<&SharedState>,
+    app: Option<RunningApp<'_>>,
     socket: Option<tokio::net::UdpSocket>,
 ) {
     let socket = if let Some(s) = socket {
@@ -77,7 +79,7 @@ pub async fn start_socket(
                 let span = tracing::info_span!("socket_request", request = ?request, dest_addr = ?dest_addr);
 
                 async {
-                    let response = match handle_socket_request(client, state, request).await {
+                    let response = match handle_socket_request(client, app, request).await {
                         Err(err) => {
                             tracing::error!("Failed to handle socket request: {err:#}");
                             let msg = format!("Bad request: {err:#}");
@@ -131,16 +133,17 @@ async fn current_playback(
 
 async fn handle_socket_request(
     client: &AppClient,
-    state: Option<&SharedState>,
+    app: Option<RunningApp<'_>>,
     request: super::Request,
 ) -> Result<Vec<u8>> {
+    let state = app.map(|(state, _)| state);
     match request {
         Request::Get(GetRequest::Key(key)) => handle_get_key_request(client, state, key).await,
         Request::Get(GetRequest::Item(item_type, id_or_name)) => {
             handle_get_item_request(client, item_type, id_or_name).await
         }
         Request::Playback(command) => {
-            handle_playback_request(client, state, command).await?;
+            handle_playback_request(client, app, command).await?;
             Ok(Vec::new())
         }
         Request::Connect(data) => {
@@ -161,7 +164,19 @@ async fn handle_socket_request(
                 }
             };
 
-            client.transfer_playback(&id, None).await?;
+            if let Some((_, tx)) = app {
+                let (reply, result) = flume::bounded(1);
+                tx.send(ClientRequest::Connect {
+                    device_id: id,
+                    reply,
+                })?;
+                result
+                    .recv_async()
+                    .await
+                    .context("waiting for device transfer")??;
+            } else {
+                client.transfer_playback(&id, None).await?;
+            }
             Ok(Vec::new())
         }
         Request::Like { unlike } => {
@@ -346,17 +361,10 @@ async fn handle_search_request(client: &AppClient, query: String) -> Result<Vec<
 
 async fn handle_playback_request(
     client: &AppClient,
-    state: Option<&SharedState>,
+    app: Option<RunningApp<'_>>,
     command: Command,
 ) -> Result<()> {
-    let playback = if let Some(state) = state {
-        state.player.read().buffered_playback.clone()
-    } else {
-        let playback = client.current_playback2().await?;
-        playback.as_ref().map(PlaybackMetadata::from_playback)
-    };
-
-    let player_request = match command {
+    let action = match command {
         Command::StartRadio(item_type, id_or_name) => {
             let sid = get_spotify_id(client, item_type, id_or_name).await?;
             let tracks = client.radio_tracks(sid.uri()).await?;
@@ -368,7 +376,7 @@ async fn handle_playback_request(
         }
         Command::StartLikedTracks { limit, random } => {
             // get a list of liked tracks' ids
-            let mut ids: Vec<PlayableId> = if let Some(state) = state {
+            let mut ids: Vec<PlayableId> = if let Some((state, _)) = app {
                 state
                     .data
                     .read()
@@ -427,56 +435,42 @@ async fn handle_playback_request(
         Command::Shuffle => PlayerRequest::Shuffle,
         Command::Repeat => PlayerRequest::Repeat,
         Command::Volume { percent, is_offset } => {
-            let volume = playback
-                .as_ref()
-                .context("no active playback found!")?
-                .volume
-                .context("playback has no volume!")?;
-            let percent = if is_offset {
-                std::cmp::max(0, (volume as i8) + percent)
+            if let Some((state, _)) = app {
+                state
+                    .player
+                    .read()
+                    .playback
+                    .as_ref()
+                    .and_then(|p| p.device.volume_percent)
+                    .context("playback has no volume")?;
+            }
+            if is_offset {
+                PlayerRequest::ChangeVolume(i32::from(percent))
             } else {
-                percent
-            };
-            PlayerRequest::Volume(percent.try_into()?)
+                PlayerRequest::Volume(percent.try_into()?)
+            }
         }
-        Command::Seek(position_offset_ms) => {
-            // Playback's progress cannot be computed trivially without knowing the `playback` variable in
-            // the function scope is from the application's state (cached) or the `current_playback` API.
-            // Therefore, we need to make an additional API request to get the playback's progress.
-            let progress = client
-                .current_playback2()
-                .await?
-                .context("no active playback found!")?
-                .progress
-                .context("playback has no progress!")?;
-            PlayerRequest::SeekTrack(
-                progress + chrono::Duration::try_milliseconds(position_offset_ms).unwrap(),
-            )
+        Command::Seek(offset) => {
+            let delta =
+                chrono::Duration::try_milliseconds(offset).context("invalid seek offset")?;
+            if let Some((state, _)) = app {
+                state
+                    .player
+                    .read()
+                    .playback_progress()
+                    .context("playback has no progress")?;
+            }
+            PlayerRequest::SeekBy(delta)
         }
     };
 
-    if let Some(state) = state {
-        // A non-null application's state indicates there is a running application instance.
-        // To reduce the latency of the CLI command, the player request is handled asynchronously
-        // knowing that the application will outlive the asynchronous task.
-        tokio::task::spawn({
-            let client = client.clone();
-            let state = state.clone();
-            async move {
-                if let Err(err) = client
-                    .handle_player_request_with_state(&state, player_request, playback)
-                    .await
-                {
-                    tracing::warn!(
-                        "Failed to handle a player request for playback CLI command: {err:#}"
-                    );
-                }
-            }
-        });
+    if let Some((_, tx)) = app {
+        tx.send(ClientRequest::Player(action))?;
     } else {
-        // Handles the player request synchronously
+        let playback = client.current_playback2().await?;
+        let metadata = playback.as_ref().map(PlaybackMetadata::from_playback);
         client
-            .handle_player_request(player_request, playback)
+            .handle_player_request(action, metadata.as_ref())
             .await?;
     }
     Ok(())
@@ -906,4 +900,168 @@ async fn handle_lyrics_request(
     }
 
     Ok(output.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::tests::{local_playback, mock_app};
+    use wiremock::MockServer;
+
+    #[tokio::test]
+    async fn tui_and_socket_controls_share_one_fifo_without_extra_reads() {
+        use crate::client::tests::expect_request;
+        use wiremock::{
+            matchers::{method, path, query_param},
+            Mock, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let mut playback = local_playback();
+        playback.progress = Some(chrono::Duration::seconds(2));
+        state.player.write().apply_playback(Some(playback));
+        expect_request(
+            &server,
+            "PUT",
+            "/v1/me/player/pause",
+            ResponseTemplate::new(204).set_delay(std::time::Duration::from_millis(50)),
+        )
+        .await;
+        expect_request(
+            &server,
+            "PUT",
+            "/v1/me/player/play",
+            ResponseTemplate::new(204),
+        )
+        .await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player/seek"))
+            .and(query_param("position_ms", "0"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (tx, rx) = flume::unbounded();
+        crate::event::handle_key_event(crossterm::event::KeyCode::Char(' ').into(), &tx, &state)
+            .unwrap();
+        handle_playback_request(&client, Some((&state, &tx)), Command::PlayPause)
+            .await
+            .unwrap();
+        handle_playback_request(&client, Some((&state, &tx)), Command::Seek(-5000))
+            .await
+            .unwrap();
+        drop(tx);
+        crate::client::RequestDispatcher::new(&client, &state)
+            .run(rx)
+            .await;
+        let calls = server.received_requests().await.unwrap();
+        assert_eq!(
+            calls.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+            [
+                "/v1/me/player/pause",
+                "/v1/me/player/play",
+                "/v1/me/player/seek"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_connect_waits_for_the_ordered_transfer_and_reports_errors() {
+        use wiremock::{
+            matchers::{body_json, method, path},
+            Mock, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let playback = local_playback();
+        state.player.write().apply_playback(Some(playback));
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player"))
+            .and(body_json(serde_json::json!({"device_ids": ["phone"]})))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (tx, rx) = flume::unbounded();
+        let connect = async {
+            let result = handle_socket_request(
+                &client,
+                Some((&state, &tx)),
+                Request::Connect(IdOrName::Id("phone".into())),
+            )
+            .await;
+            drop(tx);
+            result
+        };
+        let handle = crate::client::RequestDispatcher::new(&client, &state).run(rx);
+        let (response, ()) = tokio::join!(connect, handle);
+        assert!(response.unwrap_err().is::<rspotify::ClientError>());
+        assert_eq!(
+            state
+                .player
+                .read()
+                .playback
+                .as_ref()
+                .unwrap()
+                .device
+                .id
+                .as_deref(),
+            Some("local")
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_rejects_relative_controls_without_required_playback_metadata() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let (tx, rx) = flume::unbounded();
+        let mut playback = local_playback();
+        playback.progress = None;
+        playback.device.volume_percent = None;
+        state.player.write().apply_playback(Some(playback));
+        for command in [
+            Command::Seek(5000),
+            Command::Volume {
+                percent: 5,
+                is_offset: true,
+            },
+        ] {
+            assert!(
+                handle_playback_request(&client, Some((&state, &tx)), command)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn socket_absolute_volume_requires_a_known_volume_but_accepts_zero() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let (tx, rx) = flume::unbounded();
+        let set_volume = || {
+            handle_playback_request(
+                &client,
+                Some((&state, &tx)),
+                Command::Volume {
+                    percent: 25,
+                    is_offset: false,
+                },
+            )
+        };
+        assert!(set_volume().await.is_err());
+        let mut playback = local_playback();
+        playback.device.volume_percent = None;
+        state.player.write().apply_playback(Some(playback.clone()));
+        assert!(set_volume().await.is_err());
+        assert!(rx.is_empty());
+        playback.device.volume_percent = Some(0);
+        state.player.write().apply_playback(Some(playback));
+        set_volume().await.unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::Player(PlayerRequest::Volume(25))
+        ));
+    }
 }
