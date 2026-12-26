@@ -108,11 +108,10 @@ impl<'a> RequestDispatcher<'a> {
                     Ok(request) => self.dispatch(request),
                     Err(_) => self.closed = true,
                 },
-                // Leave the notification pending during a fetch, including initialization.
-                () = self.state.playback_changed.notified(), if !self.closed && matches!(playback, PlaybackTask::Idle | PlaybackTask::Pending(..)) => {
-                    if playback == PlaybackTask::Idle {
-                        self.schedule_refresh(Refresh::Background);
-                    }
+                // Notify retains one follow-up for events during the delay or fetch.
+                // A transfer's first GET can still be empty after streaming starts.
+                () = self.state.playback_changed.notified(), if !self.closed && playback == PlaybackTask::Idle => {
+                    self.schedule_refresh(Refresh::Background);
                 }
                 refresh = playback.wait_for_refresh(), if !self.closed || !self.commands.is_empty() => {
                     self.refresh_playback(refresh);
@@ -893,7 +892,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_during_initialization_and_reads_retains_one_follow_up() {
+    async fn streaming_during_playback_delays_and_reads_retains_one_follow_up() {
         let server = MockServer::start().await;
         let (client, state) = mock_app(&server).await;
         let events = state.clone();
@@ -911,13 +910,15 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/me/player"))
-            .respond_with(ResponseTemplate::new(204))
-            .with_priority(10)
-            .expect(2)
-            .mount(&server)
-            .await;
+        // The scheduled GET can still see no playback just after streaming starts.
+        expect_request(&server, "GET", "/v1/me/player", ResponseTemplate::new(204)).await;
+        expect_request(
+            &server,
+            "GET",
+            "/v1/me/player",
+            ResponseTemplate::new(200).set_body_json(local_playback()),
+        )
+        .await;
         let (tx, rx) = flume::unbounded();
         let dispatcher = tokio::task::spawn({
             let state = state.clone();
@@ -961,14 +962,19 @@ mod tests {
         tokio::time::advance(Duration::from_millis(101)).await;
         wait_for_refresh(second).await;
 
-        let trailing = last_update();
-        state.playback_changed.notify_one();
+        // No new event or manual refresh should be needed to recover.
+        let empty = last_update();
+        assert!(state.player.read().playback.is_none());
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(1001)).await;
-        wait_for_refresh(trailing).await;
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert_eq!(last_update(), empty);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        wait_for_refresh(empty).await;
+        assert!(state.player.read().currently_playing().is_some());
         tokio::time::advance(Duration::from_secs(3)).await;
         drop(tx);
         dispatcher.await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
     }
 
     #[tokio::test]

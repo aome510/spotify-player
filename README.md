@@ -443,6 +443,7 @@ Press `?` or `C-h` to open the shortcut help page (default for `OpenCommandHelp`
 - The running app executes playback commands in order, including commands from the CLI and media keys. Relative volume changes and seeks use the result of the preceding command. After starting or skipping a track or switching devices, the app waits one second and reads Spotify's new playback state before continuing. Otherwise it syncs once, one second after the last command finishes.
 - If a playback start or its follow-up shuffle fails, the app keeps showing the last known playback until the refresh, unless Spotify reports the active device is missing.
 - `RefreshPlayback` requests playback status immediately when idle. If a command or refresh is already in progress or a refresh is scheduled, `r` shares that sync instead of starting another request.
+- If the integrated player reports changes (including volume) while a refresh is scheduled or in progress, the app reads playback once more a second after that refresh finishes.
 - `RestartIntegratedClient` is useful for switching audio devices without restarting the app.
 
 List of supported commands:

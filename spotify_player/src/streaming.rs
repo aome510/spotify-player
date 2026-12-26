@@ -234,6 +234,12 @@ pub async fn new_connection(
         async move {
             let mut pause_armed = pause_on_startup;
             while let Some(event) = channel.recv().await {
+                // Volume changes need a Web API sync but aren't player hook events.
+                if matches!(event, player::PlayerEvent::VolumeChanged { .. }) {
+                    state.playback_changed.notify_one();
+                    continue;
+                }
+
                 // Suppress Spotify's auto-resume of the previous session on
                 // startup. The `librespot` connect transfer finalizes the
                 // play state asynchronously, so a single reactive pause is not

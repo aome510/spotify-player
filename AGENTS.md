@@ -79,7 +79,7 @@ flowchart TD
 
 - Keep relative offsets in `PlayerRequest` until execution. `PlaybackMetadata` is a temporary snapshot, not a second playback buffer.
 - `PlaybackTask` is `Idle`, `Writing`, `Pending`, or `Reading`. Writes and **required** timers/reads block the FIFO; **background** timers/reads do not. Initialization starts as an immediate required read.
-- Manual, periodic, and end-of-track reads start immediately when idle; otherwise they share pending work. Streaming events during a read retain one follow-up.
+- Manual, periodic, and end-of-track reads start immediately when idle; otherwise they share pending work. Consume `playback_changed` only when idle: streaming events (including volume changes) during a delay or read retain one follow-up without moving the first deadline.
 - Spotify's playback API is eventually consistent. The one-second delay reduces stale reads but cannot guarantee freshness. Accept the returned snapshot even if it differs from local state. A failed required read clears playback before queued commands resume.
 
 ### Context loading and HTTP sharing
