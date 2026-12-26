@@ -80,6 +80,7 @@ pub struct RequestDispatcher<'a> {
     // A URI can be reused after invalidation while its old task is still running.
     contexts: HashMap<String, Id>,
     liked_refresh: LikedRefresh,
+    queue_refresh: Option<Id>,
     playback: PlaybackTask,
     commands: VecDeque<ClientRequest>,
     closed: bool,
@@ -93,6 +94,7 @@ impl<'a> RequestDispatcher<'a> {
             tasks: JoinSet::new(),
             contexts: HashMap::new(),
             liked_refresh: LikedRefresh::None,
+            queue_refresh: None,
             playback: PlaybackTask::Idle,
             commands: VecDeque::new(),
             closed: false,
@@ -214,6 +216,12 @@ impl<'a> RequestDispatcher<'a> {
                 }
                 return;
             }
+            ClientRequest::GetCurrentUserQueue => {
+                if self.queue_refresh.is_none() {
+                    self.queue_refresh = Some(self.spawn_request(request).id());
+                }
+                return;
+            }
             ClientRequest::GetContext(id) => {
                 let uri = id.uri();
                 if self.contexts.contains_key(&uri) {
@@ -295,6 +303,9 @@ impl<'a> RequestDispatcher<'a> {
     }
 
     fn finish(&mut self, id: Id, response: Result<CompletedRequest>) -> Result<()> {
+        if self.queue_refresh == Some(id) {
+            self.queue_refresh = None;
+        }
         let result = response.and_then(|response| self.apply(id, response));
         match self.playback {
             PlaybackTask::Writing(owner) if owner == id => {
@@ -792,13 +803,11 @@ mod tests {
         assert!(state.data.read().caches.context.contains_key(&id.uri()));
     }
 
-    #[tokio::test]
-    async fn only_the_latest_background_refresh_runs_after_a_cooldown() {
-        let server = MockServer::start().await;
-        let (client, state) = app_with_middleware(&server).await;
+    async fn rate_limited_app(server: &MockServer) -> (AppClient, SharedState) {
+        let (client, state) = app_with_middleware(server).await;
         state.player.write().apply_playback(Some(local_playback()));
         expect_request(
-            &server,
+            server,
             "PUT",
             "/v1/me/player/pause",
             ResponseTemplate::new(429).insert_header("retry-after", "60"),
@@ -809,6 +818,41 @@ mod tests {
             .execute(pause)
             .await
             .is_err());
+        (client, state)
+    }
+
+    #[tokio::test]
+    async fn queue_polls_share_one_read_during_cooldown_and_can_retry_after_failure() {
+        let server = MockServer::start().await;
+        let (client, state) = rate_limited_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let endpoint = "/v1/me/player/queue";
+        let queue = serde_json::json!({"currently_playing": null, "queue": []});
+        expect_get(&server, endpoint, &queue).await;
+
+        tokio::time::pause();
+        for _ in 0..12 {
+            dispatcher.dispatch(ClientRequest::GetCurrentUserQueue);
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        // Don't let virtual time advance to the HTTP timeout while waiting for the mock server.
+        tokio::time::resume();
+        dispatcher.complete_next().await.unwrap();
+        assert!(state.player.read().queue.is_some());
+        assert!(dispatcher.tasks.is_empty());
+
+        expect_status(&server, "GET", endpoint, 500).await;
+        expect_get(&server, endpoint, queue).await;
+        let request = ClientRequest::GetCurrentUserQueue;
+        assert!(dispatcher.execute(request.clone()).await.is_err());
+        dispatcher.execute(request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_background_refresh_runs_after_a_cooldown() {
+        let server = MockServer::start().await;
+        let (client, state) = rate_limited_app(&server).await;
         Mock::given(method("PUT"))
             .and(path("/v1/me/player/volume"))
             .respond_with(ResponseTemplate::new(204))
