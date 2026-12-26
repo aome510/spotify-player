@@ -47,7 +47,7 @@ spotify_player -o device.volume=80 -o theme=dracula
 | `ap_port`                            | Spotify session connection port.                                                                                                    | `None`                                                                 |
 | `proxy`                              | Spotify session connection proxy.                                                                                                   | `None`                                                                 |
 | `theme`                              | Name of the theme to use.                                                                                                           | `default`                                                              |
-| `app_refresh_duration_in_ms`         | Interval (ms) between application refreshes.                                                                                        | `32`                                                                   |
+| `app_refresh_duration_in_ms`         | Interval (ms) between application refreshes (`>= 1`).                                                                               | `32`                                                                   |
 | `playback_refresh_duration_in_ms`    | Interval (ms) between playback refreshes.                                                                                           | `0`                                                                    |
 | `api_rate_limit_retries`             | Number of times to retry an ncspot GET request after Spotify returns `429 Too Many Requests`.                                       | `2`                                                                    |
 | `page_size_in_rows`                  | Number of rows per page for navigation.                                                                                             | `20`                                                                   |
@@ -72,7 +72,7 @@ spotify_player -o device.volume=80 -o theme=dracula
 | `cover_img_pixels`                   | Pixels per side for cover image (requires `pixelate` feature).                                                                      | `16`                                                                   |
 | `seek_duration_secs`                 | Seek duration in seconds for seek commands.                                                                                         | `5`                                                                    |
 | `sort_artist_albums_by_type`         | Sort albums by type on artist pages.                                                                                                | `false`                                                                |
-| `volume_scroll_step`                 | Volume change step when using mouse scroll.                                                                                         | `5`                                                                    |
+| `volume_scroll_step`                 | Volume change step when using mouse scroll (`1`–`100`).                                                                             | `5`                                                                    |
 | `enable_mouse_scroll_volume`         | Enable volume control via mouse scroll.                                                                                             | `false`                                                                |
 | `custom_queue`                       | Enable app-managed queue for custom playback integration (requires `streaming` feature).                                            | `true`                                                                 |
 | `pause_on_startup`                   | Start with playback paused instead of resuming the previous session (requires `streaming` feature).                                 | `false`                                                                |
@@ -147,7 +147,7 @@ Device options are configured in the `[device]` section:
 | --------------- | ---------------------------------------- | ---------------- |
 | `name`          | Device name.                             | `spotify-player` |
 | `device_type`   | Device type.                             | `speaker`        |
-| `volume`        | Initial volume (percent).                | `70`             |
+| `volume`        | Initial volume (percent, `0`–`100`).     | `70`             |
 | `bitrate`       | Bitrate in kbps (`96`, `160`, or `320`). | `320`            |
 | `audio_cache`   | Enable audio file caching.               | `false`          |
 | `normalization` | Enable audio normalization.              | `false`          |
@@ -161,10 +161,10 @@ The `[layout]` section configures the UI layout:
 
 | Option                     | Description                                          | Default |
 | -------------------------- | ---------------------------------------------------- | ------- |
-| `library.album_percent`    | Percentage of the album window in the library.       | `40`    |
-| `library.playlist_percent` | Percentage of the playlist window in the library.    | `40`    |
-| `playback_window_position` | Position of the playback window (`Top` or `Bottom`). | `Top`   |
-| `playback_window_height`   | Height of the playback window.                       | `6`     |
+| `library.album_percent`    | Percentage of the album window in the library (`album_percent + playlist_percent <= 99`).    | `40`    |
+| `library.playlist_percent` | Percentage of the playlist window in the library (`album_percent + playlist_percent <= 99`). | `40`    |
+| `playback_window_position` | Position of the playback window (`Top` or `Bottom`).                                         | `Top`   |
+| `playback_window_height`   | Height of the playback window (`1`–`65525`).                                                 | `6`     |
 
 Example:
 

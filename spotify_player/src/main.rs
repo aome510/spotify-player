@@ -296,6 +296,7 @@ fn main() -> Result<()> {
                 apply_config_override(&mut configs.app_config, key, value)?;
             }
         }
+        configs.validate().context("invalid configuration")?;
         config::set_config(configs);
     }
 
