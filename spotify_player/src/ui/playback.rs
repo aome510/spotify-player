@@ -1,14 +1,16 @@
+#[cfg(feature = "image")]
+use super::cover_image::{auto_cover_width, render_cover_image};
 use super::{
     config, utils::construct_and_render_block, Alignment, Borders, Constraint, Frame, Gauge,
     Layout, Line, LineGauge, Modifier, Paragraph, PlaybackMetadata, Rect, SharedState, Span, Style,
     Text, UIStateGuard, Wrap,
 };
-#[cfg(feature = "image")]
-use crate::state::ImageRenderInfo;
 use crate::{
     state::Track,
     ui::utils::{format_genres, to_bidi_string},
 };
+#[cfg(feature = "image")]
+use ratatui::layout::Size;
 use rspotify::model::Id;
 
 /// Render a playback window showing information about the current playback, which includes
@@ -47,74 +49,45 @@ pub fn render_playback_window(
                 }
             };
 
+            #[cfg(feature = "image")]
             let (metadata_rect, progress_bar_rect) = {
-                // Render the track's cover image if `image` feature is enabled
-                #[cfg(feature = "image")]
-                {
-                    let config = &config::get_config().app_config;
-                    let url = match item {
-                        rspotify::model::PlayableItem::Track(track) => {
-                            crate::utils::get_track_album_image_url(track)
-                        }
-                        rspotify::model::PlayableItem::Episode(episode) => {
-                            crate::utils::get_episode_show_image_url(episode)
-                        }
-                        rspotify::model::PlayableItem::Unknown(_) => None,
-                    };
-                    let data = state.data.read();
-                    let img = url.and_then(|url| data.caches.images.get(url));
-                    let split_cover =
-                        |area| split_rect_for_cover_img(area, config, ui.picker.font_size(), img);
-                    let (metadata_rect, cover_img_rect, progress_bar_rect) =
-                        match config.progress_bar_position {
-                            config::ProgressBarPosition::Bottom => {
-                                let (area, progress) = split_rect_for_progress_bar(rect);
-                                let (cover, metadata) = split_cover(area);
-                                (metadata, cover, progress)
-                            }
-                            config::ProgressBarPosition::Right => {
-                                let (cover, area) = split_cover(rect);
-                                let (metadata, progress) = split_rect_for_progress_bar(area);
-                                (metadata, cover, progress)
-                            }
-                        };
-
-                    if let Some((url, img)) = url.zip(img).filter(|_| !cover_img_rect.is_empty()) {
-                        if ui.last_cover_image_render_info.url != url
-                            || ui.last_cover_image_render_info.render_area != cover_img_rect
-                        {
-                            let state = match crate::ui::cover_image::CoverImage::new(
-                                &ui.picker,
-                                img,
-                                cover_img_rect,
-                            ) {
-                                Ok(cover) => Some(cover),
-                                Err(err) => {
-                                    tracing::error!("Failed to encode cover image: {err:#}");
-                                    None
-                                }
-                            };
-                            ui.last_cover_image_render_info = ImageRenderInfo {
-                                url: url.to_owned(),
-                                render_area: cover_img_rect,
-                                state,
-                            };
-                        }
-                        if let Some(cover) = ui.last_cover_image_render_info.state.as_mut() {
-                            cover.render(frame, cover_img_rect);
-                        }
-                    } else {
-                        ui.last_cover_image_render_info = ImageRenderInfo::default();
+                let config = &config::get_config().app_config;
+                let url = match item {
+                    rspotify::model::PlayableItem::Track(track) => {
+                        crate::utils::get_track_album_image_url(track)
                     }
-                    (metadata_rect, progress_bar_rect)
-                }
+                    rspotify::model::PlayableItem::Episode(episode) => {
+                        crate::utils::get_episode_show_image_url(episode)
+                    }
+                    rspotify::model::PlayableItem::Unknown(_) => None,
+                };
+                let data = state.data.read();
+                let img = url.and_then(|url| data.caches.images.get(url));
+                let size = Size::new(
+                    config.cover_img_length as u16,
+                    config.cover_img_width as u16,
+                );
+                let split_cover =
+                    |area| split_rect_for_cover_img(area, size, ui.picker.font_size(), img);
+                let (metadata_rect, cover_img_rect, progress_bar_rect) =
+                    match config.progress_bar_position {
+                        config::ProgressBarPosition::Bottom => {
+                            let (area, progress) = split_rect_for_progress_bar(rect);
+                            let (cover, metadata) = split_cover(area);
+                            (metadata, cover, progress)
+                        }
+                        config::ProgressBarPosition::Right => {
+                            let (cover, area) = split_cover(rect);
+                            let (metadata, progress) = split_rect_for_progress_bar(area);
+                            (metadata, cover, progress)
+                        }
+                    };
 
-                #[cfg(not(feature = "image"))]
-                {
-                    let chunks = split_rect_for_progress_bar(rect);
-                    (chunks.0, chunks.1)
-                }
+                render_cover_image(frame, ui, cover_img_rect, url.zip(img));
+                (metadata_rect, progress_bar_rect)
             };
+            #[cfg(not(feature = "image"))]
+            let (metadata_rect, progress_bar_rect) = split_rect_for_progress_bar(rect);
 
             if let Some(ref playback) = player.buffered_playback {
                 let playback_text = construct_playback_text(ui, state, item, playback);
@@ -152,7 +125,7 @@ pub fn render_playback_window(
     // clear the previous widget's area before rendering the text.
     #[cfg(feature = "image")]
     {
-        ui.last_cover_image_render_info = ImageRenderInfo::default();
+        ui.last_cover_image_render_info = crate::state::ImageRenderInfo::default();
     }
 
     if player.playback_last_updated_time.is_none() {
@@ -198,44 +171,24 @@ fn split_rect_for_progress_bar(rect: Rect) -> (Rect, Rect) {
 #[cfg(feature = "image")]
 fn split_rect_for_cover_img(
     rect: Rect,
-    config: &config::AppConfig,
+    size: Size,
     font: ratatui_image::FontSize,
     image: Option<&image::DynamicImage>,
 ) -> (Rect, Rect) {
-    let rows = rect.height.min(config.cover_img_width as u16);
-    if rows == 0 {
-        return (Rect::ZERO, rect);
-    }
-    let columns = if config.cover_img_length == 0 {
-        let available = ratatui::layout::Size::new(rect.width / 2, rows);
-        // Reserve a square until the decoded image is available.
-        let width = match image {
-            Some(img) => {
-                ratatui_image::Resize::Scale(None)
-                    .size_for(img, font, available)
-                    .width
-            }
-            None => (u32::from(rows) * u32::from(font.height))
-                .div_ceil(u32::from(font.width.max(1)))
-                .min(u32::from(available.width)) as u16,
-        };
-        width.min(available.width)
-    } else {
-        config.cover_img_length as u16
+    let rows = rect.height.min(size.height);
+    let columns = match size.width {
+        0 => auto_cover_width(image, font, Size::new(rect.width / 2, rows)),
+        columns => columns,
     };
-    if columns == 0 {
+    if rows == 0 || columns == 0 {
         return (Rect::ZERO, rect);
     }
-    let chunks = Layout::horizontal([Constraint::Length(columns), Constraint::Fill(0)])
-        .spacing(1)
-        .split(rect);
-    (
-        Rect {
-            height: rows,
-            ..chunks[0]
-        },
-        chunks[1],
-    )
+    let [mut cover, metadata] =
+        Layout::horizontal([Constraint::Length(columns), Constraint::Fill(0)])
+            .spacing(1)
+            .areas(rect);
+    cover.height = rows;
+    (cover, metadata)
 }
 
 fn construct_playback_text(
@@ -511,10 +464,11 @@ fn split_rect_for_playback_window(state: &SharedState, rect: Rect) -> (Rect, Rec
 
 #[cfg(all(test, feature = "image"))]
 mod tests {
-    use super::{config::AppConfig, split_rect_for_cover_img, Rect};
+    use super::{split_rect_for_cover_img, Rect, Size};
     use image::DynamicImage;
     use ratatui_image::FontSize;
 
+    const AUTO: Size = Size::new(0, 5);
     const CELL: FontSize = FontSize {
         width: 8,
         height: 16,
@@ -522,65 +476,43 @@ mod tests {
 
     #[test]
     fn auto_cover_width_follows_image_and_cell_aspect_ratios() {
-        let config = AppConfig {
-            cover_img_width: 5,
-            cover_img_length: 0,
-            ..AppConfig::default()
-        };
         let area = Rect::new(1, 1, 80, 5);
         for (width, height, columns) in [(160, 160, 10), (160, 90, 18), (80, 160, 5)] {
             let image = DynamicImage::new_rgb8(width, height);
-            let (cover, metadata) = split_rect_for_cover_img(area, &config, CELL, Some(&image));
+            let (cover, metadata) = split_rect_for_cover_img(area, AUTO, CELL, Some(&image));
             assert_eq!(cover, Rect::new(1, 1, columns, 5));
             assert_eq!(metadata.left(), cover.right() + 1);
         }
-        let (loading, _) = split_rect_for_cover_img(area, &config, CELL, None);
+        let (loading, _) = split_rect_for_cover_img(area, AUTO, CELL, None);
         assert_eq!(loading.width, 10);
     }
 
     #[test]
     fn narrow_windows_limit_only_automatic_cover_width() {
-        let mut config = AppConfig {
-            cover_img_width: 5,
-            cover_img_length: 0,
-            ..AppConfig::default()
-        };
         let area = Rect::new(0, 0, 24, 5);
         let image = DynamicImage::new_rgb8(160, 90);
-        let (cover, metadata) = split_rect_for_cover_img(area, &config, CELL, Some(&image));
+        let (cover, metadata) = split_rect_for_cover_img(area, AUTO, CELL, Some(&image));
         assert_eq!(cover.width, 12);
         assert_eq!(metadata.width, 11);
 
-        config.cover_img_length = 15;
-        let (cover, _) = split_rect_for_cover_img(area, &config, CELL, Some(&image));
+        let (cover, _) = split_rect_for_cover_img(area, Size::new(15, 5), CELL, Some(&image));
         assert_eq!(cover.width, 15);
     }
 
     #[test]
     fn empty_cover_dimensions_leave_full_width_for_metadata() {
         let image = DynamicImage::new_rgb8(160, 160);
-        let zero_rows_config = AppConfig {
-            cover_img_width: 0,
-            cover_img_length: 0,
-            ..AppConfig::default()
-        };
-        let area = Rect::new(1, 1, 80, 5);
-        for img in [Some(&image), None] {
-            let (cover, metadata) = split_rect_for_cover_img(area, &zero_rows_config, CELL, img);
-            assert_eq!(cover, Rect::ZERO);
-            assert_eq!(metadata, area);
-        }
-
-        let default_config = AppConfig {
-            cover_img_width: 5,
-            cover_img_length: 0,
-            ..AppConfig::default()
-        };
-        for tight_area in [Rect::new(1, 1, 80, 0), Rect::new(1, 1, 1, 5)] {
-            let (cover, metadata) =
-                split_rect_for_cover_img(tight_area, &default_config, CELL, Some(&image));
-            assert_eq!(cover, Rect::ZERO);
-            assert_eq!(metadata, tight_area);
+        for (area, size) in [
+            (Rect::new(1, 1, 80, 5), Size::ZERO),
+            (Rect::new(1, 1, 80, 0), AUTO),
+            (Rect::new(1, 1, 1, 5), AUTO),
+        ] {
+            for img in [Some(&image), None] {
+                assert_eq!(
+                    split_rect_for_cover_img(area, size, CELL, img),
+                    (Rect::ZERO, area)
+                );
+            }
         }
     }
 }

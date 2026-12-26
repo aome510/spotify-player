@@ -3,12 +3,66 @@ use std::io::Write;
 use anyhow::{Context, Result};
 use base64::Engine;
 use image::DynamicImage;
-use ratatui::{buffer::CellDiffOption, layout::Rect, Frame};
+use ratatui::{
+    buffer::CellDiffOption,
+    layout::{Rect, Size},
+    Frame,
+};
 use ratatui_image::{
     picker::{Picker, ProtocolType},
     protocol::Protocol,
-    Image, Resize,
+    FontSize, Image, Resize,
 };
+
+use crate::state::{ImageRenderInfo, UIState};
+
+const RESIZE: Resize = Resize::Scale(None);
+
+pub(super) fn auto_cover_width(
+    image: Option<&DynamicImage>,
+    font: FontSize,
+    available: Size,
+) -> u16 {
+    if available.area() == 0 {
+        return 0;
+    }
+    if let Some(image) = image {
+        return RESIZE.size_for(image, font, available).width;
+    }
+
+    // Reserve a square until the decoded image is available.
+    let pixels = u32::from(available.height) * u32::from(font.height);
+    pixels
+        .div_ceil(u32::from(font.width.max(1)))
+        .min(u32::from(available.width)) as u16
+}
+
+pub(super) fn render_cover_image(
+    frame: &mut Frame,
+    ui: &mut UIState,
+    area: Rect,
+    image: Option<(&str, &DynamicImage)>,
+) {
+    let cached = &mut ui.last_cover_image_render_info;
+    let Some((url, img)) = image.filter(|_| !area.is_empty()) else {
+        *cached = ImageRenderInfo::default();
+        return;
+    };
+
+    if cached.url != url || cached.render_area != area {
+        let state = CoverImage::new(&ui.picker, img, area)
+            .inspect_err(|err| tracing::error!("Failed to encode cover image: {err:#}"))
+            .ok();
+        *cached = ImageRenderInfo {
+            url: url.to_owned(),
+            render_area: area,
+            state,
+        };
+    }
+    if let Some(cover) = &mut cached.state {
+        cover.render(frame, area);
+    }
+}
 
 /// A cover image prepared for a fixed render area. Construct it once per `(url, area)` and reuse
 /// it across frames.
@@ -23,7 +77,7 @@ pub enum CoverImage {
 
 impl CoverImage {
     /// Prepare `img` for rendering into `area` using the protocol selected by `picker`.
-    pub fn new(picker: &Picker, img: &DynamicImage, area: Rect) -> Result<Self> {
+    fn new(picker: &Picker, img: &DynamicImage, area: Rect) -> Result<Self> {
         if picker.protocol_type() == ProtocolType::Iterm2 {
             Ok(Self::Iterm2 {
                 escape: encode_iterm2(img, area)?,
@@ -31,14 +85,14 @@ impl CoverImage {
             })
         } else {
             let protocol = picker
-                .new_protocol(img.clone(), area.into(), Resize::Scale(None))
+                .new_protocol(img.clone(), area.into(), RESIZE)
                 .context("encode cover image protocol")?;
             Ok(Self::Widget(Box::new(protocol)))
         }
     }
 
     /// Render the cover image into `area`.
-    pub fn render(&mut self, frame: &mut Frame, area: Rect) {
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
         match self {
             Self::Widget(protocol) => frame.render_widget(Image::new(protocol.as_ref()), area),
             Self::Iterm2 { escape, drawn } => {
