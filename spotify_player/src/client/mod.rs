@@ -347,8 +347,9 @@ impl AppClient {
             Err(error)
                 if !explicit_transfer && playback.is_some() && is_not_found_error(&error) =>
             {
+                // Recover at most once. Discovery can turn a tentative play into a pause.
                 #[cfg(feature = "streaming")]
-                if let Some(action) = action {
+                if let Some(action) = action.filter(|_| !needs_snapshot) {
                     match self.recover_playback(action, playback.as_ref()).await {
                         Ok(RecoveryOutcome::Transferred(result)) => {
                             return Ok(ClientResponse::PlaybackInvalidated(result))
@@ -2521,6 +2522,57 @@ pub(crate) mod tests {
             .mount(server)
             .await;
         (client, state, device_id)
+    }
+
+    #[cfg(feature = "streaming")]
+    #[tokio::test]
+    async fn toggle_discovered_as_pause_does_not_resume_on_404() {
+        let server = MockServer::start().await;
+        let (client, state, id) = mock_player(&server).await;
+        let mut playback = local_playback();
+        playback.device = sample_device(Some(&id), true);
+        mock_devices(&[playback.device.clone()])
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        expect_request(
+            &server,
+            "GET",
+            "/v1/me/player",
+            ResponseTemplate::new(200).set_body_json(playback),
+        )
+        .await;
+        expect_request(
+            &server,
+            "PUT",
+            "/v1/me/player/pause",
+            ResponseTemplate::new(404),
+        )
+        .await;
+        // A second recovery would see the device as inactive and transfer with play=true.
+        let inactive = sample_device(Some(&id), false);
+        Mock::given(method("GET"))
+            .and(path("/v1/me/player/devices"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"devices": [inactive]})),
+            )
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = RequestDispatcher::new(&client, &state)
+            .execute(ClientRequest::Player(PlayerRequest::ResumePause))
+            .await
+            .unwrap_err();
+        assert!(is_not_found_error(&err));
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     #[cfg(feature = "streaming")]

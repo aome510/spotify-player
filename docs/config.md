@@ -87,6 +87,7 @@ spotify_player -o device.volume=80 -o theme=dracula
 - Identical ncspot GETs share an in-flight request, not a completed response. Playback status (`GET /me/player`) is coordinated separately. After a successful non-player write through either client, new GETs no longer join requests started before the write.
 - `ap_port` and `proxy` are passed to Librespot for session configuration. Librespot uses its defaults if unset.
 - Setting a positive `playback_refresh_duration_in_ms` enables periodic polling and may trigger rate limits. The default (`0`) disables periodic polling. The app syncs with Spotify one second after the playback command queue drains. Track starts, skips and device transfers require a sync before the next queued command runs. Streaming events share a refresh one second after the first event. Manual (`r`) and periodic refreshes run immediately when idle and share any pending sync.
+- Spotify can report the previous track, device, or playback settings even after acknowledging a change. The one-second delay reduces this risk but does not guarantee fresh data. If the display is still out of date after a sync, press `r` to refresh again.
 - `enable_streaming` accepts `Always`, `Never`, or `DaemonOnly`. For backward compatibility, `true`/`false` are also accepted.
 - `border_type`, `progress_bar_type`, and `progress_bar_position` accept only the values listed in the table above.
 - `explicit_icon` can be set to any Unicode character or an empty string to disable explicit markers.

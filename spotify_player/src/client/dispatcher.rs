@@ -18,6 +18,9 @@ use crate::state::{
     USER_LIKED_TRACKS_ID, USER_LIKED_TRACKS_URI,
 };
 
+// Spotify can acknowledge a command or emit a player event before GET /me/player
+// reflects it. This delay is a best effort, not a consistency guarantee. We trust
+// the next snapshot rather than retrying until it matches our local prediction.
 const PLAYBACK_REFRESH_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]

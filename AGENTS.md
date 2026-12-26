@@ -14,15 +14,17 @@ This file guides coding agents when working in this repository.
 | ----------------------------- | --------------------------------------------------------------------------- |
 | `main.rs`                     | Entry point; wires threads/tasks; CLI arg parsing; logging init             |
 | `state/`                      | Shared app state (`Arc<State>`): UI, player data, library caches, queue     |
-| `state/model.rs`              | Core domain types: `Track`, `Album`, `Artist`, `Playlist`, `Playback`, etc. |
-| `state/player.rs`             | `PlayerState`: current playback, devices, queue, progress estimation        |
+| `state/model.rs`              | Domain types and `PlaybackMetadata` snapshots for commands and rendering    |
+| `state/player.rs`             | `PlayerState`: one playback state, progress, mute restoration, devices, queue |
 | `state/data.rs`               | `AppData`: user library, TTL memory caches, file-cache persistence          |
 | `state/ui/`                   | `UIState`: page history stack, popup state, key buffer, count prefix        |
-| `client/mod.rs`               | `AppClient`: Spotify API calls, session management                          |
-| `client/request.rs`           | `ClientRequest` / `PlayerRequest` enums (async message types)               |
-| `client/response.rs`          | `ClientResponse`: typed results returned by client tasks                    |
-| `client/dispatcher.rs`        | `RequestDispatcher`: schedules requests and applies results to shared state |
-| `client/handlers.rs`          | Session and player-event watchers                                           |
+| `client/request.rs`           | `ClientRequest` / `PlayerRequest`: intent, including relative seek and volume |
+| `client/dispatcher.rs`        | `RequestDispatcher`: player FIFO, refresh timers, task ownership, publication |
+| `client/mod.rs`               | `AppClient`: API calls, playback initialization, command execution, recovery |
+| `client/response.rs`          | `ClientResponse`: typed snapshots, local updates, and invalidations          |
+| `client/handlers.rs`          | Session restart/reconnect, page changes, queue and playback refresh triggers |
+| `client/spotify.rs`           | Session replacement, primary/fallback API routing, post-write invalidation   |
+| `client/middleware.rs`        | ncspot in-flight GET sharing, `Retry-After` cooldown and GET retries         |
 | `config/mod.rs`               | `Configs` loaded once into a `OnceLock`; read via `config::get_config()`    |
 | `config/keymap.rs`            | Default keybindings and key sequence lookup                                 |
 | `config/theme.rs`             | Theme definitions and style resolution                                      |
@@ -34,7 +36,7 @@ This file guides coding agents when working in this repository.
 | `ui/{page,playback,popup}.rs` | Render functions for pages, playback bar, popups                            |
 | `ui/streaming.rs`             | FFT audio visualizer: `VisualizationSink`, `VisBands`, bar chart            |
 | `streaming.rs`                | librespot connection + audio backend setup (feature-gated)                  |
-| `cli/`                        | Unix socket server and client for inter-process CLI commands                |
+| `cli/`                        | Loopback UDP client/server and standalone CLI execution                     |
 | `auth.rs`                     | OAuth scopes and librespot credential/session building                      |
 | `media_control.rs`            | OS media key integration via `souvlaki` (feature-gated)                     |
 
@@ -43,36 +45,58 @@ This file guides coding agents when working in this repository.
 ```mermaid
 flowchart LR
     Input["TUI events / media keys / player watcher"] -->|flume| D
-    CLI["Running-app CLI controls"] -->|flume| D
-    Restart["Manual restart / invalid session"] --> Watcher["Session watcher"] --> D
+    CLI["Running-app CLI playback / connect"] -->|flume| D
+    Restart["Manual restart / invalid session"] --> Watcher["Session watcher"]
+    Watcher -->|Reconnect| Init["Playback initialization"]
+    Startup["Startup"] --> Init --> D
     Streaming["librespot events"] -->|Notify| D
-    D["RequestDispatcher (Tokio)"] -->|Player FIFO| API["AppClient"]
-    D -->|Concurrent reads and library edits| API
+    D["RequestDispatcher (Tokio)"] -->|Ordered player commands| API["AppClient"]
+    D -->|Concurrent catalog and library work| API
     API -->|ClientResponse via JoinSet| D
     D -->|Publish current results| State["Arc&lt;State&gt;"]
     State --> UI["ratatui render thread"]
 ```
 
-Event/UI threads never await API calls. `AppClient::handle_request` takes no shared state.
-The dispatcher checks task IDs before publishing playback or per-URI context reads.
+- Event/UI threads never await API calls. `AppClient::handle_request` takes captured inputs, not shared state. Only the dispatcher publishes playback results.
+- Running-app CLI playback commands acknowledge enqueueing; `connect` waits for the transfer result. Standalone CLI commands execute directly.
 
 ### Playback FIFO
 
 ```mermaid
 flowchart TD
-    Next["Resolve next command from PlayerState"] --> Write["Execute command and recovery"]
-    Write -->|Known effect| Apply["Update local state"]
+    Next["Read PlayerState when dequeued"] --> Write["Execute command and recovery"]
+    Write -->|Pause, seek, volume, mute, shuffle, repeat| Apply["Apply PlaybackUpdate locally"]
     Apply -->|More commands| Next
     Apply -->|Queue empty| Background["Background GET after 1 s"]
-    Background -->|New command supersedes GET| Next
-    Write -->|Track or device may have changed| Required["Required GET after 1 s"]
+    Background -->|New command supersedes timer or GET| Next
+    Background -->|Still owns task ID| Snapshot["Apply Spotify snapshot"]
+    Write -->|Start, skip, transfer or recovery| Required["Required GET after 1 s"]
     Write -->|Start or follow-up shuffle failed| Keep["Keep last known playback"] --> Required
     Write -->|Active device not found| Clear["Clear missing playback"] --> Required
-    Required --> Snapshot["Publish snapshot before resuming FIFO"]
+    Required -->|FIFO waits for result| Snapshot
     Snapshot -->|More commands| Next
 ```
 
-Manual and periodic refreshes share pending work. Streaming events during a read retain one follow-up.
+- Keep relative offsets in `PlayerRequest` until execution. `PlaybackMetadata` is a temporary snapshot, not a second playback buffer.
+- `PlaybackTask` is `Idle`, `Writing`, `Pending`, or `Reading`. Writes and **required** timers/reads block the FIFO; **background** timers/reads do not. Initialization starts as an immediate required read.
+- Manual, periodic, and end-of-track reads start immediately when idle; otherwise they share pending work. Streaming events during a read retain one follow-up.
+- Spotify's playback API is eventually consistent. The one-second delay reduces stale reads but cannot guarantee freshness. Accept the returned snapshot even if it differs from local state. A failed required read clears playback before queued commands resume.
+
+### Context loading and HTTP sharing
+
+```mermaid
+flowchart TD
+    Request["GetContext"] --> Check{"Cached or already loading?"}
+    Check -->|Yes| Reuse["Reuse context or active load"]
+    Check -->|No| Load["Register URI and task ID; fetch pages"]
+    Load --> Owner{"Task still owns URI?"}
+    Edit["Playlist edit or reconnect"] -->|Revoke ownership| Owner
+    Owner -->|No| Drop["Discard stale result"]
+    Owner -->|Yes| Publish["Publish to AppData"]
+```
+
+- **Dispatcher:** Deduplicate the whole load by URI. Liked tracks bypass completed cache hits. Repeated reads queue one follow-up; an intervening library edit also invalidates the active result and its staged cache file.
+- **HTTP middleware:** Share only overlapping ncspot GETs with equivalent URLs, never completed responses. `GET /me/player` bypasses sharing. Successful non-player writes through either API identity prevent new reads from joining pre-write requests.
 
 ### Feature flags
 
