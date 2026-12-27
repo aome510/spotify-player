@@ -94,7 +94,7 @@ spotify_player -o device.volume=80 -o theme=dracula
 
 #### Media control
 
-Media control (`enable_media_control`) is enabled by default on Linux but disabled on macOS and Windows. On these platforms, the OS requires an open window to receive media events, which may cause the terminal to lose focus on startup.
+Media control (`enable_media_control`) is enabled by default on Linux but disabled on macOS and Windows. On these platforms, the OS requires an open window to receive media events, which may cause the terminal to lose focus on startup. On macOS, Now Playing updates initialize in a paused state and only sync while playback is active on this device's integrated streaming client so remote playback does not trigger Bluetooth audio handoff.
 
 ### Player event hook command
 

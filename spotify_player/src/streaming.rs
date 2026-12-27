@@ -238,11 +238,13 @@ pub async fn new_connection(
     let pause_on_startup =
         configs.app_config.pause_on_startup && IS_FIRST_CONNECTION.swap(false, Ordering::SeqCst);
 
+    let state_for_device = Arc::clone(&state);
     let player_event_task = tokio::task::spawn({
         let mut channel = player.get_player_event_channel();
         async move {
             let mut pause_armed = pause_on_startup;
             while let Some(event) = channel.recv().await {
+                let is_stopped = matches!(event, player::PlayerEvent::Stopped { .. });
                 // Suppress Spotify's auto-resume of the previous session on
                 // startup. The `librespot` connect transfer finalizes the
                 // play state asynchronously, so a single reactive pause is not
@@ -302,7 +304,15 @@ pub async fn new_connection(
                             }
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        // Refresh playback state when librespot stops (e.g., remote transfer) even if polling is disabled.
+                        if is_stopped {
+                            if let Some(ref bands) = state.vis_bands {
+                                bands.lock().is_active = false;
+                            }
+                            state.playback_changed.notify_one();
+                        }
+                    }
                 }
             }
         }
@@ -310,9 +320,11 @@ pub async fn new_connection(
 
     tracing::info!("Starting an integrated Spotify player using librespot's spirc protocol");
 
+    let device_id = session.device_id().to_string();
     let (spirc, spirc_task) = Spirc::new(connect_config, session, creds, player, mixer)
         .await
         .context("initialize spirc")?;
+    *state_for_device.local_device_id.lock() = Some(device_id);
 
     tokio::task::spawn(async move {
         tokio::select! {

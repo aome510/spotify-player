@@ -14,21 +14,110 @@ use crate::{
     utils::map_join,
 };
 
+#[derive(Debug, Clone, Copy)]
+enum SyncScope {
+    AllDevices,
+    LocalOnly,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PlaybackLocation {
+    None,
+    Remote { is_playing: bool },
+    Local { is_playing: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackSyncAction {
+    Update { is_playing: bool },
+    PauseAndClear,
+    Skip,
+}
+
+const SYNC_SCOPE: SyncScope = if cfg!(target_os = "macos") {
+    SyncScope::LocalOnly
+} else {
+    SyncScope::AllDevices
+};
+
+fn decide_playback_sync(
+    scope: SyncScope,
+    location: PlaybackLocation,
+    was_local: bool,
+) -> PlaybackSyncAction {
+    match (scope, location) {
+        (SyncScope::LocalOnly, PlaybackLocation::None | PlaybackLocation::Remote { .. }) => {
+            if was_local {
+                PlaybackSyncAction::PauseAndClear
+            } else {
+                PlaybackSyncAction::Skip
+            }
+        }
+        (_, PlaybackLocation::None) => PlaybackSyncAction::Skip,
+        (_, PlaybackLocation::Local { is_playing })
+        | (SyncScope::AllDevices, PlaybackLocation::Remote { is_playing }) => {
+            PlaybackSyncAction::Update { is_playing }
+        }
+    }
+}
+
+fn is_playback_on_local_device(
+    state: &SharedState,
+    playback: Option<&rspotify::model::CurrentPlaybackContext>,
+) -> bool {
+    #[cfg(feature = "streaming")]
+    {
+        if !state.is_streaming_enabled() {
+            return false;
+        }
+        let local_device_id = state.local_device_id.lock();
+        let Some(local_id) = local_device_id.as_deref() else {
+            return false;
+        };
+        playback.is_some_and(|p| p.device.id.as_deref() == Some(local_id))
+    }
+    #[cfg(not(feature = "streaming"))]
+    {
+        let _ = (state, playback);
+        false
+    }
+}
+
 fn update_control_metadata(
     state: &SharedState,
     controls: &mut MediaControls,
     prev_info: &mut String,
+    was_local: &mut bool,
 ) -> Result<(), souvlaki::Error> {
     let player = state.player.read();
+    let current_item = player.currently_playing();
+    let playback = player.playback.as_ref();
+    let is_local_device = is_playback_on_local_device(state, playback);
+    let is_playing = playback.is_some_and(|p| p.is_playing);
 
-    match player.currently_playing() {
-        None => {}
-        Some(item) => {
+    let location = match (current_item.is_some(), is_local_device) {
+        (false, _) => PlaybackLocation::None,
+        (true, true) => PlaybackLocation::Local { is_playing },
+        (true, false) => PlaybackLocation::Remote { is_playing },
+    };
+
+    match decide_playback_sync(SYNC_SCOPE, location, *was_local) {
+        PlaybackSyncAction::Skip => {}
+        PlaybackSyncAction::PauseAndClear => {
+            controls.set_playback(MediaPlayback::Paused { progress: None })?;
+            controls.set_metadata(MediaMetadata::default())?;
+            prev_info.clear();
+            *was_local = false;
+        }
+        PlaybackSyncAction::Update { is_playing } => {
+            let item = current_item.expect("current_item is Some when updating playback");
+            *was_local = is_local_device;
+
             let progress = player
                 .playback_progress()
                 .and_then(|p| Some(MediaPosition(p.to_std().ok()?)));
 
-            if player.playback.as_ref().expect("playback").is_playing {
+            if is_playing {
                 controls.set_playback(MediaPlayback::Playing { progress })?;
             } else {
                 controls.set_playback(MediaPlayback::Paused { progress })?;
@@ -174,19 +263,19 @@ pub fn start_event_watcher(
             tracing::error!("Failed to send media control request: {err:#}");
         }
     })?;
-    // For some reason, on startup, media playback needs to be initialized with `Playing`
-    // for the track metadata to be shown up on the MacOS media status bar.
-    controls.set_playback(MediaPlayback::Playing { progress: None })?;
+    // Start paused so launching idle does not claim active OS playback before a track starts.
+    controls.set_playback(MediaPlayback::Paused { progress: None })?;
 
     // The below refresh duration should be no less than 1s to avoid **overloading** linux dbus
     // handler provided by the souvlaki library, which only handles an event every 1s.
     // [1]: https://github.com/Sinono3/souvlaki/blob/b4d47bb2797ffdd625c17192df640510466762e1/src/platform/linux/mod.rs#L450
     let refresh_duration = std::time::Duration::from_secs(1);
     let mut info = String::new();
+    let mut was_local = false;
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut volume = None;
     loop {
-        update_control_metadata(state, &mut controls, &mut info)?;
+        update_control_metadata(state, &mut controls, &mut info, &mut was_local)?;
         #[cfg(all(unix, not(target_os = "macos")))]
         update_control_volume(state, &mut controls, &mut volume)?;
         std::thread::sleep(refresh_duration);
@@ -301,5 +390,78 @@ mod windows {
 
             msg.message == WM_QUIT
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decide_playback_sync, PlaybackLocation, PlaybackSyncAction, SyncScope};
+
+    #[test]
+    fn remote_playback_is_ignored_when_local_only() {
+        assert_eq!(
+            decide_playback_sync(
+                SyncScope::LocalOnly,
+                PlaybackLocation::Remote { is_playing: true },
+                false
+            ),
+            PlaybackSyncAction::Skip
+        );
+    }
+
+    #[test]
+    fn local_playback_updates_state_when_local_only() {
+        assert_eq!(
+            decide_playback_sync(
+                SyncScope::LocalOnly,
+                PlaybackLocation::Local { is_playing: true },
+                false
+            ),
+            PlaybackSyncAction::Update { is_playing: true }
+        );
+        assert_eq!(
+            decide_playback_sync(
+                SyncScope::LocalOnly,
+                PlaybackLocation::Local { is_playing: false },
+                true
+            ),
+            PlaybackSyncAction::Update { is_playing: false }
+        );
+    }
+
+    #[test]
+    fn leaving_local_device_pauses_once_then_skips() {
+        assert_eq!(
+            decide_playback_sync(
+                SyncScope::LocalOnly,
+                PlaybackLocation::Remote { is_playing: true },
+                true
+            ),
+            PlaybackSyncAction::PauseAndClear
+        );
+        assert_eq!(
+            decide_playback_sync(SyncScope::LocalOnly, PlaybackLocation::None, true),
+            PlaybackSyncAction::PauseAndClear
+        );
+        assert_eq!(
+            decide_playback_sync(SyncScope::LocalOnly, PlaybackLocation::None, false),
+            PlaybackSyncAction::Skip
+        );
+    }
+
+    #[test]
+    fn all_devices_updates_when_item_present_and_skips_when_empty() {
+        assert_eq!(
+            decide_playback_sync(
+                SyncScope::AllDevices,
+                PlaybackLocation::Remote { is_playing: true },
+                false
+            ),
+            PlaybackSyncAction::Update { is_playing: true }
+        );
+        assert_eq!(
+            decide_playback_sync(SyncScope::AllDevices, PlaybackLocation::None, false),
+            PlaybackSyncAction::Skip
+        );
     }
 }
