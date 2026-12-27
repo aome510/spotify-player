@@ -89,11 +89,10 @@ pub fn render_playback_window(
             #[cfg(not(feature = "image"))]
             let (metadata_rect, progress_bar_rect) = split_rect_for_progress_bar(rect);
 
-            if let Some(metadata) = player.playback_metadata() {
-                let playback_text = construct_playback_text(ui, state, item, &metadata);
-                let playback_desc = Paragraph::new(playback_text);
-                frame.render_widget(playback_desc, metadata_rect);
-            }
+            let playback_text =
+                construct_playback_text(ui, state, item, player.playback_metadata().as_ref());
+            let playback_desc = Paragraph::new(playback_text);
+            frame.render_widget(playback_desc, metadata_rect);
 
             let duration = match item {
                 rspotify::model::PlayableItem::Track(track) => track.duration,
@@ -195,7 +194,7 @@ fn construct_playback_text(
     ui: &UIStateGuard,
     state: &SharedState,
     playable: &rspotify::model::PlayableItem,
-    playback: &PlaybackMetadata,
+    playback: Option<&PlaybackMetadata>,
 ) -> Text<'static> {
     // Construct a "styled" text (`playback_text`) from playback's data
     // based on a user-configurable format string (app_config.playback_format)
@@ -227,7 +226,7 @@ fn construct_playback_text(
                 continue;
             }
             "{status}" => (
-                if playback.is_playing {
+                if playback.map_or(false, |p| p.is_playing) {
                     &configs.app_config.play_icon
                 } else {
                     &configs.app_config.pause_icon
@@ -330,27 +329,32 @@ fn construct_playback_text(
                 }
             },
             "{metadata}" => {
-                let repeat_value = <&'static str>::from(playback.repeat_state).to_string();
+                let metadata_str = match playback {
+                    Some(playback) => {
+                        let repeat_value = <&'static str>::from(playback.repeat_state).to_string();
 
-                let volume_value = if let Some(volume) = playback.mute_state {
-                    format!("{volume}% (muted)")
-                } else {
-                    format!("{}%", playback.volume.unwrap_or_default())
-                };
+                        let volume_value = if let Some(volume) = playback.mute_state {
+                            format!("{volume}% (muted)")
+                        } else {
+                            format!("{}%", playback.volume.unwrap_or_default())
+                        };
 
-                let mut parts = vec![];
+                        let mut parts = vec![];
 
-                for field in &configs.app_config.playback_metadata_fields {
-                    match field.as_str() {
-                        "repeat" => parts.push(format!("repeat: {repeat_value}")),
-                        "shuffle" => parts.push(format!("shuffle: {}", playback.shuffle_state)),
-                        "volume" => parts.push(format!("volume: {volume_value}")),
-                        "device" => parts.push(format!("device: {}", playback.device_name)),
-                        _ => {}
+                        for field in &configs.app_config.playback_metadata_fields {
+                            match field.as_str() {
+                                "repeat" => parts.push(format!("repeat: {repeat_value}")),
+                                "shuffle" => parts.push(format!("shuffle: {}", playback.shuffle_state)),
+                                "volume" => parts.push(format!("volume: {volume_value}")),
+                                "device" => parts.push(format!("device: {}", playback.device_name)),
+                                _ => {}
+                            }
+                        }
+
+                        parts.join(" | ")
                     }
-                }
-
-                let metadata_str = parts.join(" | ");
+                    None => String::new(),
+                };
                 (metadata_str, ui.theme.playback_metadata())
             }
             _ => continue,
