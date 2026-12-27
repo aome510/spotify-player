@@ -61,6 +61,9 @@ pub enum ClientRequest {
     GetLyrics {
         track_id: TrackId<'static>,
     },
+    /// Load a library item's image into `caches.thumbnails`.
+    #[cfg(feature = "image")]
+    LoadThumbnail(String),
     CreatePlaylist {
         user_id: Option<UserId<'static>>,
         playlist_name: String,

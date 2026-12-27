@@ -35,6 +35,11 @@ pub(super) enum ClientResponse {
         track_uri: String,
         lyrics: Option<Lyrics>,
     },
+    #[cfg(feature = "image")]
+    Thumbnail {
+        url: String,
+        image: image::DynamicImage,
+    },
     CurrentUserQueue(Box<CurrentUserQueue>),
     PlaylistUpdated {
         playlist_uri: String,

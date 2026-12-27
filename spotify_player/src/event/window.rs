@@ -5,7 +5,7 @@ use crate::{
         construct_album_actions, construct_artist_actions, construct_playlist_actions,
         construct_show_actions,
     },
-    state::{Episode, MutableWindowState, Show, UIStateGuard},
+    state::{Episode, LibraryItem, MutableWindowState, Show, UIStateGuard},
 };
 use command::Action;
 use rand::RngExt;
@@ -168,19 +168,28 @@ pub fn handle_command_for_focused_context_window(
                 };
 
                 match focus {
-                    ArtistFocusState::Albums => handle_command_for_album_list_window(
-                        command,
-                        &ui.search_filtered_items(albums),
-                        &data,
-                        ui,
-                        client_pub,
-                    ),
-                    ArtistFocusState::RelatedArtists => Ok(handle_command_for_artist_list_window(
-                        command,
-                        &ui.search_filtered_items(related_artists),
-                        &data,
-                        ui,
-                    )),
+                    ArtistFocusState::Albums => {
+                        let albums = ui.search_filtered_items(albums);
+                        if config::library_shows_covers()
+                            && handle_grid_navigation(command, ui, albums.len())
+                        {
+                            return Ok(true);
+                        }
+                        handle_command_for_album_list_window(
+                            command, &albums, &data, ui, client_pub,
+                        )
+                    }
+                    ArtistFocusState::RelatedArtists => {
+                        let artists = ui.search_filtered_items(related_artists);
+                        if config::library_shows_covers()
+                            && handle_grid_navigation(command, ui, artists.len())
+                        {
+                            return Ok(true);
+                        }
+                        Ok(handle_command_for_artist_list_window(
+                            command, &artists, &data, ui,
+                        ))
+                    }
                     ArtistFocusState::TopTracks => handle_command_for_track_table_window(
                         command, client_pub, None, top_tracks, &data, ui, state,
                     ),
@@ -575,6 +584,110 @@ pub fn handle_command_for_playlist_list_window(
     true
 }
 
+/// Move the selection of a grid with `len` items: up and down by a whole row, left and right by
+/// one item. Returns whether `command` was a grid move.
+pub fn handle_grid_navigation(command: Command, ui: &mut UIStateGuard, len: usize) -> bool {
+    let Some(id) = ui.current_page_mut().selected().filter(|id| *id < len) else {
+        return false;
+    };
+    let count = ui.count_prefix.unwrap_or(1);
+    let Some(target) = grid_move_target(command, id, len - 1, ui.grid_columns, count) else {
+        return false;
+    };
+    ui.current_page_mut().select(target);
+    true
+}
+
+/// Where a grid move from item `id` lands, in a grid of `columns` items per row whose last item
+/// is `last`. A move past the first or last row stops in that row.
+fn grid_move_target(
+    command: Command,
+    id: usize,
+    last: usize,
+    columns: usize,
+    count: usize,
+) -> Option<usize> {
+    let (row, last_row) = (id / columns, last / columns);
+    Some(match command {
+        Command::SelectNextOrScrollDown => {
+            std::cmp::min(id + count.min(last_row - row) * columns, last)
+        }
+        Command::SelectPreviousOrScrollUp => id - count.min(row) * columns,
+        Command::SelectRight => std::cmp::min(id + count, last),
+        Command::SelectLeft => id.saturating_sub(count),
+        _ => return None,
+    })
+}
+
+/// Handle a command for the Library page's `Grid` and `CoverList` views.
+pub fn handle_command_for_library_grid(
+    command: Command,
+    items: &[&LibraryItem],
+    data: &DataReadGuard,
+    ui: &mut UIStateGuard,
+    client_pub: &flume::Sender<ClientRequest>,
+) -> Result<bool> {
+    let id = ui.current_page_mut().selected().unwrap_or_default();
+    if id >= items.len() {
+        return Ok(false);
+    }
+    if handle_grid_navigation(command, ui, items.len()) {
+        return Ok(true);
+    }
+    let count = ui.count_prefix;
+    if handle_navigation_command(command, ui.current_page_mut(), id, items.len(), count) {
+        return Ok(true);
+    }
+
+    match (command, *items[id]) {
+        (Command::ChooseSelected, LibraryItem::Playlist(PlaylistFolderItem::Folder(f))) => {
+            if let PageState::Library { state } = ui.current_page_mut() {
+                state.grid.select(Some(0));
+                state.playlist_folder_id = f.target_id;
+            }
+        }
+        (Command::ChooseSelected, item) => {
+            let Some(context_id) = item.context_id() else {
+                return Ok(false);
+            };
+            ui.new_page(PageState::Context {
+                id: None,
+                context_page_type: ContextPageType::Browsing(context_id),
+                state: None,
+            });
+        }
+        (
+            Command::ShowActionsOnSelectedItem,
+            LibraryItem::Playlist(PlaylistFolderItem::Playlist(p)),
+        ) => {
+            let actions = construct_playlist_actions(p, data);
+            ui.popup = Some(PopupState::ActionList(
+                Box::new(ActionListItem::Playlist(p.clone(), actions)),
+                ListState::default(),
+            ));
+        }
+        (Command::ShowActionsOnSelectedItem, LibraryItem::Album(a)) => {
+            let actions = construct_album_actions(a, data);
+            ui.popup = Some(PopupState::ActionList(
+                Box::new(ActionListItem::Album(a.clone(), actions)),
+                ListState::default(),
+            ));
+        }
+        (Command::ShowActionsOnSelectedItem, LibraryItem::Artist(a)) => {
+            let actions = construct_artist_actions(a, data);
+            ui.popup = Some(PopupState::ActionList(
+                Box::new(ActionListItem::Artist(a.clone(), actions)),
+                ListState::default(),
+            ));
+        }
+        (Command::AddSelectedItemToQueue, LibraryItem::Album(a)) => {
+            client_pub.send(ClientRequest::AddAlbumToQueue(a.id.clone()))?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 pub fn handle_command_for_show_list_window(
     command: Command,
     shows: &[&Show],
@@ -703,4 +816,30 @@ fn handle_command_for_episode_table_window(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_moves_stop_at_the_first_and_last_row() {
+        // 14 items, 6 per row: rows 0..=5, 6..=11 and 12..=13
+        let target = |command, id, count| grid_move_target(command, id, 13, 6, count);
+        let (down, up) = (
+            Command::SelectNextOrScrollDown,
+            Command::SelectPreviousOrScrollUp,
+        );
+
+        assert_eq!(target(down, 2, 1), Some(8));
+        assert_eq!(target(down, 10, 1), Some(13), "no item below: last item");
+        assert_eq!(target(down, 12, 1), Some(12), "already in the last row");
+        assert_eq!(target(down, 0, 9), Some(12));
+        assert_eq!(target(up, 8, 1), Some(2));
+        assert_eq!(target(up, 2, 1), Some(2), "already in the first row");
+        assert_eq!(target(up, 13, 9), Some(1));
+        assert_eq!(target(Command::SelectRight, 12, 5), Some(13));
+        assert_eq!(target(Command::SelectLeft, 1, 5), Some(0));
+        assert_eq!(target(Command::ChooseSelected, 1, 1), None);
+    }
 }

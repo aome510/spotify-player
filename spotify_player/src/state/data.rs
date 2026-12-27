@@ -5,10 +5,10 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::sync::LazyLock;
 
 use super::model::{
-    Album, Artist, Category, Context, ContextId, Id, Item, ItemId, Playlist, PlaylistFolderItem,
-    PlaylistFolderNode, SearchResults, Show, Track, TrackId,
+    Album, Artist, Category, Context, ContextId, Id, Item, ItemId, LibraryItem, Playlist,
+    PlaylistFolderItem, PlaylistFolderNode, SearchResults, Show, Track, TrackId,
 };
-use super::Lyrics;
+use super::{LibraryGridFilter, Lyrics};
 
 pub type DataReadGuard<'a> = parking_lot::RwLockReadGuard<'a, AppData>;
 
@@ -66,6 +66,10 @@ pub struct MemoryCaches {
     pub genres: ttl_cache::TtlCache<String, Vec<String>>,
     #[cfg(feature = "image")]
     pub images: ttl_cache::TtlCache<String, image::DynamicImage>,
+    /// Library item images, kept apart from `images` so scrolling a list never evicts the
+    /// playback cover.
+    #[cfg(feature = "image")]
+    pub thumbnails: ttl_cache::TtlCache<String, image::DynamicImage>,
 }
 
 #[derive(Default, Debug)]
@@ -84,6 +88,8 @@ impl MemoryCaches {
             genres: ttl_cache::TtlCache::new(64),
             #[cfg(feature = "image")]
             images: ttl_cache::TtlCache::new(64),
+            #[cfg(feature = "image")]
+            thumbnails: ttl_cache::TtlCache::new(128),
         }
     }
 
@@ -277,6 +283,31 @@ impl UserData {
                 PlaylistFolderItem::Folder(f) => f.current_id == folder_id,
             })
             .collect()
+    }
+
+    /// Library items for the `Grid` and `CoverList` views, limited to the types `filter`
+    /// selects: the folder's playlists, then albums, then artists.
+    pub fn library_items(
+        &self,
+        filter: LibraryGridFilter,
+        folder_id: usize,
+    ) -> Vec<LibraryItem<'_>> {
+        let all = filter == LibraryGridFilter::All;
+        let mut items = vec![];
+        if all || filter == LibraryGridFilter::Playlists {
+            items.extend(
+                self.folder_playlists_items(folder_id)
+                    .into_iter()
+                    .map(LibraryItem::Playlist),
+            );
+        }
+        if all || filter == LibraryGridFilter::Albums {
+            items.extend(self.saved_albums.iter().map(LibraryItem::Album));
+        }
+        if all || filter == LibraryGridFilter::Artists {
+            items.extend(self.followed_artists.iter().map(LibraryItem::Artist));
+        }
+        items
     }
 
     /// Check if a track is a liked track

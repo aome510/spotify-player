@@ -242,6 +242,12 @@ impl<'a> RequestDispatcher<'a> {
             {
                 return
             }
+            #[cfg(feature = "image")]
+            ClientRequest::LoadThumbnail(url)
+                if data.read().caches.thumbnails.contains_key(url) =>
+            {
+                return
+            }
             _ => {}
         }
         self.spawn_request(request);
@@ -455,6 +461,15 @@ impl<'a> RequestDispatcher<'a> {
                     .caches
                     .lyrics
                     .insert(track_uri, lyrics, *TTL_CACHE_DURATION);
+            }
+            #[cfg(feature = "image")]
+            Response::Thumbnail { url, image } => {
+                state
+                    .data
+                    .write()
+                    .caches
+                    .thumbnails
+                    .insert(url, image, *TTL_CACHE_DURATION);
             }
             Response::Search { query, result } => match result {
                 Ok(results) => state.data.write().caches.complete_search(query, results),

@@ -247,6 +247,27 @@ pub struct LayoutConfig {
 pub struct LibraryLayoutConfig {
     pub playlist_percent: u16,
     pub album_percent: u16,
+    pub view: LibraryView,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+/// How the Library page shows its playlists, albums and artists.
+pub enum LibraryView {
+    /// Three text lists: playlists, albums and artists.
+    List,
+    /// One grid of cover images, filtered by item type. Needs the `image` feature; without it,
+    /// falls back to `List`.
+    Grid,
+    /// One list with a small cover per row, filtered by item type. Needs the `image` feature;
+    /// without it, falls back to `List`.
+    CoverList,
+}
+config_parser_impl!(LibraryView);
+
+/// Whether the Library and artist pages show cover images (the `Grid` or `CoverList` view), which
+/// needs the `image` feature.
+pub fn library_shows_covers() -> bool {
+    cfg!(feature = "image") && get_config().app_config.layout.library.view != LibraryView::List
 }
 
 #[allow(dead_code)]
@@ -445,6 +466,7 @@ impl Default for LayoutConfig {
             library: LibraryLayoutConfig {
                 playlist_percent: 40,
                 album_percent: 40,
+                view: LibraryView::List,
             },
             playback_window_position: Position::Top,
             playback_window_height: 6,

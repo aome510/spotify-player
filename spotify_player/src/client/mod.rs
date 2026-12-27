@@ -530,6 +530,13 @@ impl AppClient {
                 track_uri: track_id.uri(),
                 lyrics: self.lyrics(track_id).await?,
             },
+            #[cfg(feature = "image")]
+            ClientRequest::LoadThumbnail(url) => {
+                let image = self
+                    .load_thumbnail(&url, image_cache_dir().as_deref())
+                    .await?;
+                Response::Thumbnail { url, image }
+            }
             ClientRequest::GetCurrentUser => {
                 Response::CurrentUser(Box::new(self.current_user().await?))
             }
@@ -1521,6 +1528,7 @@ impl AppClient {
 
     // Handle new track event
     async fn handle_new_playback_event(&self, state: &SharedState) -> Result<()> {
+        #[cfg(feature = "notify")]
         let configs = config::get_config();
 
         let curr_item = {
@@ -1560,10 +1568,7 @@ impl AppClient {
             rspotify::model::PlayableItem::Unknown(_) => return Ok(()),
         };
 
-        let cache_dir = configs
-            .app_config
-            .enable_cover_image_cache
-            .then(|| configs.cache_folder.join("image"));
+        let cache_dir = image_cache_dir();
         #[cfg_attr(not(feature = "notify"), allow(unused_variables))]
         let cover_path = if let Some(url) = url {
             match self.load_cover(state, url, cache_dir.as_deref()).await {
@@ -1703,6 +1708,52 @@ impl AppClient {
         n
     }
 
+    /// Load a library item's image, downscaled to at most `MAX_THUMBNAIL_SIZE` pixels per side.
+    #[cfg(feature = "image")]
+    async fn load_thumbnail(
+        &self,
+        url: &str,
+        cache_dir: Option<&Path>,
+    ) -> Result<image::DynamicImage> {
+        const MAX_THUMBNAIL_SIZE: u32 = 300;
+
+        let path = cache_dir.map(|dir| cached_image_path(dir, url));
+        let (bytes, downloaded) = self.fetch_image(url, path.as_deref()).await?;
+        let (image, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut image = image::load_from_memory(&bytes).context("decode thumbnail")?;
+            if image.width().max(image.height()) > MAX_THUMBNAIL_SIZE {
+                image = image.thumbnail(MAX_THUMBNAIL_SIZE, MAX_THUMBNAIL_SIZE);
+            }
+            #[cfg(feature = "pixelate")]
+            Self::pixelate_image(&mut image);
+            Ok((image, bytes))
+        })
+        .await??;
+
+        if let Some(path) = path.filter(|_| downloaded) {
+            if let Err(err) = tokio::fs::write(&path, bytes).await {
+                tracing::warn!("Failed to save thumbnail to {}: {err:#}", path.display());
+            }
+        }
+        Ok(image)
+    }
+
+    /// Read an image from `path`, or download it from `url` if there is no readable copy.
+    /// Also returns whether the image was downloaded.
+    async fn fetch_image(&self, url: &str, path: Option<&Path>) -> Result<(Vec<u8>, bool)> {
+        if let Some(path) = path {
+            match tokio::fs::read(path).await {
+                Ok(bytes) => return Ok((bytes, false)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!("Failed to read cached image {}: {err:#}", path.display());
+                }
+            }
+        }
+        let response = self.http.get(url).send().await?.error_for_status()?;
+        Ok((response.bytes().await?.to_vec(), true))
+    }
+
     /// Populate the enabled cover caches and return the on-disk icon, if available.
     async fn load_cover(
         &self,
@@ -1710,49 +1761,20 @@ impl AppClient {
         url: &str,
         cache_dir: Option<&Path>,
     ) -> Result<Option<PathBuf>> {
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-        use sha2::{Digest as _, Sha256};
-
-        let path = cache_dir.map(|dir| {
-            let key = URL_SAFE_NO_PAD.encode(Sha256::digest(url));
-            dir.join(format!("{key}.jpg"))
-        });
+        let path = cache_dir.map(|dir| cached_image_path(dir, url));
         #[cfg(feature = "image")]
         let needs_image = !state.data.read().caches.images.contains_key(url);
         #[cfg(not(feature = "image"))]
         let needs_image = false;
 
-        let cached = match &path {
-            None if !needs_image => return Ok(None),
-            None => None,
-            Some(path) if !needs_image => {
-                if tokio::fs::try_exists(path).await? {
-                    return Ok(Some(path.clone()));
-                }
-                None
+        if !needs_image {
+            match &path {
+                None => return Ok(None),
+                Some(path) if tokio::fs::try_exists(path).await? => return Ok(Some(path.clone())),
+                Some(_) => {}
             }
-            Some(path) => match tokio::fs::read(path).await {
-                Ok(bytes) => Some(bytes),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(err) => {
-                    tracing::warn!("Failed to read cached cover {}: {err:#}", path.display());
-                    None
-                }
-            },
-        };
-        let downloaded = cached.is_none();
-        let bytes = match cached {
-            Some(bytes) => bytes,
-            None => self
-                .http
-                .get(url)
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await?
-                .to_vec(),
-        };
+        }
+        let (bytes, downloaded) = self.fetch_image(url, path.as_deref()).await?;
 
         #[cfg(feature = "image")]
         let bytes = if needs_image {
@@ -1839,6 +1861,24 @@ fn is_not_found_error(err: &anyhow::Error) -> bool {
                 )
         )
     })
+}
+
+/// Folder for downloaded images, unless the user disabled the on-disk cache.
+fn image_cache_dir() -> Option<PathBuf> {
+    let configs = config::get_config();
+    configs
+        .app_config
+        .enable_cover_image_cache
+        .then(|| configs.cache_folder.join("image"))
+}
+
+/// Where `dir` keeps the image downloaded from `url`.
+fn cached_image_path(dir: &Path, url: &str) -> PathBuf {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest as _, Sha256};
+
+    let key = URL_SAFE_NO_PAD.encode(Sha256::digest(url));
+    dir.join(format!("{key}.jpg"))
 }
 
 #[cfg(feature = "streaming")]
@@ -2400,6 +2440,30 @@ pub(crate) mod tests {
             .await
             .is_err());
         assert!(state.data.read().caches.images.contains_key(&url));
+    }
+
+    #[cfg(feature = "image")]
+    #[tokio::test]
+    async fn thumbnails_are_downscaled_and_downloaded_once() {
+        let server = MockServer::start().await;
+        let (client, _state) = mock_app(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut png = std::io::Cursor::new(vec![]);
+        image::DynamicImage::new_rgb8(640, 320)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(png.into_inner()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            let image = client
+                .load_thumbnail(&server.uri(), Some(dir.path()))
+                .await
+                .unwrap();
+            assert_eq!((image.width(), image.height()), (300, 150));
+        }
     }
 
     #[cfg(feature = "streaming")]

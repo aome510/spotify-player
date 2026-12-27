@@ -285,6 +285,14 @@ impl Default for KeymapConfig {
                     command: Command::SelectLastOrScrollToBottom,
                 },
                 Keymap {
+                    key_sequence: "left".into(),
+                    command: Command::SelectLeft,
+                },
+                Keymap {
+                    key_sequence: "right".into(),
+                    command: Command::SelectRight,
+                },
+                Keymap {
                     key_sequence: "s t".into(),
                     command: Command::SortTrackByTitle,
                 },

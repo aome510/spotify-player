@@ -166,6 +166,7 @@ The `[layout]` section configures the UI layout:
 | -------------------------- | ---------------------------------------------------- | ------- |
 | `library.album_percent`    | Percentage of the album window in the library.       | `40`    |
 | `library.playlist_percent` | Percentage of the playlist window in the library.    | `40`    |
+| `library.view`             | How the library page shows its items (see below).    | `List`  |
 | `playback_window_position` | Position of the playback window (`Top` or `Bottom`). | `Top`   |
 | `playback_window_height`   | Height of the playback window.                       | `6`     |
 
@@ -174,10 +175,20 @@ Example:
 ```toml
 
 [layout]
-library = { album_percent = 40, playlist_percent = 40 }
+library = { album_percent = 40, playlist_percent = 40, view = "List" }
 playback_window_position = "Top"
 
 ```
+
+`library.view` accepts:
+
+- `List`: three text lists (playlists, albums, artists).
+- `Grid`: one grid of cover images.
+- `CoverList`: one list with a small cover image on each row.
+
+`Grid` and `CoverList` require the `image` feature. Without it they fall back to `List`.
+
+Both show all library items in one window. `FocusNextWindow` and `FocusPreviousWindow` switch between all items, playlists, albums and artists. `album_percent` and `playlist_percent` have no effect in these views. The artist page shows its albums and related artists the same way.
 
 ## Themes
 
