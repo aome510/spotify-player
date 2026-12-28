@@ -419,6 +419,9 @@ To enable [fuzzy search](https://en.wikipedia.org/wiki/Approximate_string_matchi
 - `like`: Like currently playing track
 - `authenticate`: Authenticate the application
 - `playlist`: Playlist editing (new, delete, import, fork, etc)
+- `generate`: Generate shell completions for the application CLI
+- `features`: Print compiled-in features
+- `lyrics`: Print lyrics for a track or the currently playing track
 
 For more details, run `spotify_player -h` or `spotify_player {command} -h`.
 
@@ -507,7 +510,7 @@ List of supported commands:
 | `SortTrackByDuration`           | sort the track table (if any) by track's duration                                                   | `s d`              |
 | `SortLibraryAlphabetically`     | sort the library alphabetically                                                                     | `s l a`            |
 | `SortLibraryByRecent`           | sort the library (playlists and albums) by recently added items                                     | `s l r`            |
-| `ReverseOrder`                  | reverse the order of the track table (if any)                                                       | `s r`              |
+| `ReverseTrackOrder`             | reverse the order of the track table (if any)                                                       | `s r`              |
 | `MovePlaylistItemUp`            | move playlist item up one position                                                                  | `C-k`              |
 | `MovePlaylistItemDown`          | move playlist item down one position                                                                | `C-j`              |
 | `CreatePlaylist`                | create a new playlist                                                                               | `N`                |
