@@ -55,6 +55,7 @@ spotify_player -o device.volume=80 -o theme=dracula
 | `enable_streaming`                   | Enable streaming (`Always`, `Never`, or `DaemonOnly`).                                                                              | `Always`                                                               |
 | `load_liked_tracks_on_startup`       | Load all liked tracks at startup (useful to avoid rate limits with large libraries).                                                | `true`                                                                 |
 | `enable_audio_visualization`         | Show a real-time frequency bar chart in the playback window (requires `streaming` feature).                                         | `false`                                                                |
+| `audio_visualization_delay_ms`       | Extra visualization delay in ms for outputs such as Bluetooth headphones. Values above `5000` are capped and logged (requires `streaming` feature). | `0`                                                                    |
 | `enable_notify`                      | Enable notifications (requires `notify` feature).                                                                                   | `true`                                                                 |
 | `enable_cover_image_cache`           | Cache covers on disk for reuse and notification icons. Disabling this still allows in-memory rendering with `image`.                | `true`                                                                 |
 | `notify_streaming_only`              | Send notifications only when streaming is active (requires `streaming` and `notify` features).                                      | `false`                                                                |
@@ -164,10 +165,10 @@ The `[layout]` section configures the UI layout:
 
 | Option                     | Description                                          | Default |
 | -------------------------- | ---------------------------------------------------- | ------- |
-| `library.album_percent`    | Percentage of the album window in the library.       | `40`    |
-| `library.playlist_percent` | Percentage of the playlist window in the library.    | `40`    |
-| `playback_window_position` | Position of the playback window (`Top` or `Bottom`). | `Top`   |
-| `playback_window_height`   | Height of the playback window.                       | `6`     |
+| `library.album_percent`    | Percentage of the album window in the library (`album_percent + playlist_percent <= 99`).    | `40`    |
+| `library.playlist_percent` | Percentage of the playlist window in the library (`album_percent + playlist_percent <= 99`). | `40`    |
+| `playback_window_position` | Position of the playback window (`Top` or `Bottom`).                                         | `Top`   |
+| `playback_window_height`   | Height of the playback window (`1`–`65525`).                                                 | `6`     |
 
 Example:
 

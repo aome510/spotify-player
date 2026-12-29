@@ -1,4 +1,4 @@
-use crate::{client::AppClient, config, state::SharedState};
+use crate::{client::AppClient, config, state::SharedState, ui::streaming::SharedVisBands};
 use anyhow::Context;
 use librespot_connect::{ConnectConfig, Spirc};
 use librespot_core::authentication::Credentials;
@@ -162,7 +162,7 @@ pub async fn new_connection(
     state: SharedState,
     session: Session,
     creds: Credentials,
-) -> anyhow::Result<Spirc> {
+) -> anyhow::Result<(Spirc, Option<SharedVisBands>)> {
     let configs = config::get_config();
     let device = &configs.app_config.device;
 
@@ -207,23 +207,20 @@ pub async fn new_connection(
         session.device_id()
     );
 
+    let vis_bands = state.new_vis_bands(&configs.app_config);
     let player = {
-        // Clone the Option<Arc<...>> so the factory closure can move it.
-        // vis_bands is Some iff enable_audio_visualization is true.
-        let vis_bands = state.vis_bands.as_ref().map(Arc::clone);
+        let vis_bands = vis_bands.clone();
+        let vis_delay =
+            std::time::Duration::from_millis(configs.app_config.audio_visualization_delay_ms);
         player::Player::new(
             player_config,
             session.clone(),
             mixer.get_soft_volume(),
             move || -> Box<dyn Sink> {
                 let real = backend(None, AudioFormat::default());
-                if let Some(ref bands) = vis_bands {
+                if let Some(bands) = vis_bands {
                     Box::new(crate::ui::streaming::VisualizationSink::new(
-                        real,
-                        Arc::clone(bands),
-                        // librespot defaults to 44100 Hz; adjust here if
-                        // PlayerConfig::sample_rate is changed in the future.
-                        44_100.0,
+                        real, bands, vis_delay,
                     ))
                 } else {
                     real
@@ -240,6 +237,7 @@ pub async fn new_connection(
 
     let device_id = session.device_id().to_string();
     let player_event_task = tokio::task::spawn({
+        let vis_bands = vis_bands.clone();
         let mut channel = player.get_player_event_channel();
         let state = Arc::clone(&state);
         let device_id = device_id.clone();
@@ -281,14 +279,15 @@ pub async fn new_connection(
                     }
                     Ok(Some(event)) => {
                         tracing::info!("Got a new player event: {event:?}");
-                        match event {
-                            PlayerEvent::Playing { .. } => {
-                                state.set_local_streaming_active(&device_id, true);
+                        if matches!(event, PlayerEvent::Playing { .. }) {
+                            state.set_local_device_active(&device_id, true);
+                        }
+                        if let Some(bands) = &vis_bands {
+                            match event {
+                                PlayerEvent::Playing { .. } => bands.lock().is_active = true,
+                                PlayerEvent::Paused { .. } => bands.lock().is_active = false,
+                                _ => {}
                             }
-                            PlayerEvent::Paused { .. } => {
-                                state.set_local_streaming_active(&device_id, false);
-                            }
-                            _ => {}
                         }
                         state.playback_changed.notify_one();
 
@@ -306,13 +305,15 @@ pub async fn new_connection(
                             state.set_local_device_active(&device_id, true);
                         }
                         player::PlayerEvent::SessionDisconnected { .. }
-                            if state.set_local_device_active(&device_id, false) =>
+                        | player::PlayerEvent::Stopped { .. }
+                            if state.is_current_local_device(&device_id) =>
                         {
-                            state.playback_changed.notify_one();
-                        }
-                        player::PlayerEvent::Stopped { .. }
-                            if state.set_local_streaming_active(&device_id, false) =>
-                        {
+                            if matches!(event, player::PlayerEvent::SessionDisconnected { .. }) {
+                                state.set_local_device_active(&device_id, false);
+                            }
+                            if let Some(bands) = &vis_bands {
+                                bands.lock().is_active = false;
+                            }
                             state.playback_changed.notify_one();
                         }
                         _ => {}
@@ -329,15 +330,19 @@ pub async fn new_connection(
         .context("initialize spirc")?;
     state.set_local_device(device_id.clone());
 
+    let task_bands = vis_bands.clone();
     tokio::task::spawn(async move {
         tokio::select! {
             () = spirc_task => {},
             _ = player_event_task => {}
         }
         state.set_local_device_active(&device_id, false);
+        if let Some(bands) = task_bands {
+            bands.lock().is_active = false;
+        }
     });
 
     tracing::info!("New streaming connection has been established!");
 
-    Ok(spirc)
+    Ok((spirc, vis_bands))
 }

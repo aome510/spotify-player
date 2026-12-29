@@ -265,8 +265,8 @@ impl AppClient {
         session: librespot_core::Session,
         creds: librespot_core::authentication::Credentials,
     ) -> Result<()> {
-        let new_conn =
-            crate::streaming::new_connection(self.clone(), state, session, creds).await?;
+        let (new_conn, vis_bands) =
+            crate::streaming::new_connection(self.clone(), state.clone(), session, creds).await?;
         let mut stream_conn = self.stream_conn.lock();
         // shutdown old streaming connection and replace it with a new connection
         if let Some(conn) = stream_conn.as_ref() {
@@ -275,6 +275,7 @@ impl AppClient {
             }
         }
         *stream_conn = Some(new_conn);
+        *state.vis_bands.lock() = vis_bands;
         Ok(())
     }
 

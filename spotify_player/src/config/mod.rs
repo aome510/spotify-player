@@ -45,6 +45,11 @@ impl Configs {
             cache_folder: cache_folder.to_path_buf(),
         })
     }
+
+    /// Validates the effective layout configuration after overrides are applied.
+    pub fn validate(&self) -> Result<()> {
+        self.app_config.validate()
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, ConfigParse)]
@@ -121,6 +126,8 @@ pub struct AppConfig {
 
     #[cfg(feature = "streaming")]
     pub enable_audio_visualization: bool,
+    #[cfg(feature = "streaming")]
+    pub audio_visualization_delay_ms: u64,
 
     #[cfg(feature = "notify")]
     pub enable_notify: bool,
@@ -395,6 +402,8 @@ impl Default for AppConfig {
 
             #[cfg(feature = "streaming")]
             enable_audio_visualization: false,
+            #[cfg(feature = "streaming")]
+            audio_visualization_delay_ms: 0,
 
             #[cfg(feature = "notify")]
             enable_notify: true,
@@ -452,10 +461,31 @@ impl Default for LayoutConfig {
     }
 }
 
+// Reserve room for the visualization bar chart (8 rows) and bottom border lines (2 rows)
+// so `split_rect_for_playback_window` never wraps `u16`.
+const MAX_PLAYBACK_WINDOW_HEIGHT: usize = u16::MAX as usize - 10;
+
 impl LayoutConfig {
-    fn check_values(&self) -> anyhow::Result<()> {
-        if self.library.album_percent + self.library.playlist_percent > 99 {
-            anyhow::bail!("Invalid library layout: summation of album_percent and playlist_percent cannot be greater than 99!");
+    fn validate(&self) -> anyhow::Result<()> {
+        if self
+            .library
+            .album_percent
+            .checked_add(self.library.playlist_percent)
+            .is_none_or(|sum| sum > 99)
+        {
+            anyhow::bail!(
+                "Invalid layout.library: album_percent ({}) + playlist_percent ({}) cannot be greater than 99",
+                self.library.album_percent,
+                self.library.playlist_percent
+            );
+        }
+        if self.playback_window_height == 0
+            || self.playback_window_height > MAX_PLAYBACK_WINDOW_HEIGHT
+        {
+            anyhow::bail!(
+                "Invalid layout.playback_window_height ({}): must be between 1 and {MAX_PLAYBACK_WINDOW_HEIGHT}",
+                self.playback_window_height
+            );
         }
         Ok(())
     }
@@ -468,8 +498,11 @@ impl AppConfig {
             config.write_config_file(path)?;
         }
 
-        config.layout.check_values()?;
         Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.layout.validate()
     }
 
     // parses configurations from an application config file in `path` folder,
@@ -606,5 +639,77 @@ mod tests {
 
         apply_config_override(&mut config, "load_liked_tracks_on_startup", "false").unwrap();
         assert!(!config.load_liked_tracks_on_startup);
+    }
+
+    #[test]
+    fn test_validate_layout_bounds() {
+        let cases: &[(&[(&str, &str)], bool)] = &[
+            (
+                &[
+                    ("layout.library.album_percent", "49"),
+                    ("layout.library.playlist_percent", "50"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("layout.library.album_percent", "50"),
+                    ("layout.library.playlist_percent", "50"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("layout.library.album_percent", "65535"),
+                    ("layout.library.playlist_percent", "1"),
+                ],
+                false,
+            ),
+            (&[("layout.playback_window_height", "0")], false),
+            (&[("layout.playback_window_height", "65525")], true),
+            (&[("layout.playback_window_height", "65526")], false),
+        ];
+
+        for &(overrides, expect_ok) in cases {
+            let mut config = AppConfig::default();
+            for &(key, value) in overrides {
+                apply_config_override(&mut config, key, value).unwrap();
+            }
+            assert_eq!(config.validate().is_ok(), expect_ok, "{overrides:?}");
+        }
+    }
+
+    #[test]
+    fn test_configs_validate_after_override() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+
+        std::fs::write(
+            config_dir.path().join(APP_CONFIG_FILE),
+            "[layout.library]\nalbum_percent = 40\nplaylist_percent = 40\n",
+        )
+        .unwrap();
+        let mut configs = Configs::new(config_dir.path(), cache_dir.path()).unwrap();
+        apply_config_override(
+            &mut configs.app_config,
+            "layout.library.album_percent",
+            "70",
+        )
+        .unwrap();
+        assert!(configs.validate().is_err());
+
+        std::fs::write(
+            config_dir.path().join(APP_CONFIG_FILE),
+            "[layout.library]\nalbum_percent = 60\nplaylist_percent = 60\n",
+        )
+        .unwrap();
+        let mut configs = Configs::new(config_dir.path(), cache_dir.path()).unwrap();
+        apply_config_override(
+            &mut configs.app_config,
+            "layout.library.album_percent",
+            "30",
+        )
+        .unwrap();
+        assert!(configs.validate().is_ok());
     }
 }

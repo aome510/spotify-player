@@ -16,6 +16,8 @@ pub use queue::*;
 pub use ui::*;
 
 use crate::config;
+#[cfg(feature = "streaming")]
+use crate::ui::streaming::SharedVisBands;
 
 pub use parking_lot::{Mutex, RwLock};
 
@@ -47,11 +49,9 @@ pub struct State {
     #[cfg(feature = "streaming")]
     local_device: Mutex<Option<LocalDeviceState>>,
 
-    /// Shared FFT frequency-band data written by the audio sink and read by the UI.
-    /// `Some` only when `enable_audio_visualization` is `true`; avoids allocating
-    /// the mutex/state entirely when the feature is not in use.
+    /// The current connection's visualization, if enabled.
     #[cfg(feature = "streaming")]
-    pub vis_bands: Option<Arc<Mutex<crate::ui::streaming::VisBands>>>,
+    pub vis_bands: Mutex<Option<SharedVisBands>>,
 
     pub logs: Arc<Mutex<VecDeque<String>>>,
 }
@@ -79,13 +79,7 @@ impl State {
             #[cfg(feature = "streaming")]
             local_device: Mutex::new(None),
             #[cfg(feature = "streaming")]
-            vis_bands: if configs.app_config.enable_audio_visualization {
-                Some(Arc::new(Mutex::new(
-                    crate::ui::streaming::VisBands::default(),
-                )))
-            } else {
-                None
-            },
+            vis_bands: Mutex::new(None),
 
             logs: log_buffer,
         }
@@ -109,67 +103,45 @@ impl State {
         self.is_streaming_enabled() && config::get_config().app_config.custom_queue
     }
 
-    /// Returns `true` when the local librespot player is actively streaming
-    /// audio (i.e. a `Playing` event has been received and no `Paused` / `stop`
-    /// has occurred since).  Used by the UI to decide whether to allocate and
-    /// render the audio-visualization area.
+    /// A replacement connection needs its own bands while the old sink drains.
     #[cfg(feature = "streaming")]
-    pub fn is_local_streaming_active(&self) -> bool {
-        self.vis_bands.as_ref().is_some_and(|b| b.lock().is_active)
+    pub fn new_vis_bands(&self, app: &config::AppConfig) -> Option<SharedVisBands> {
+        (!self.is_daemon && app.enable_audio_visualization).then(SharedVisBands::default)
     }
 
+    /// Whether the UI should reserve space for the current connection's chart.
     #[cfg(feature = "streaming")]
-    fn update_local_device(
-        &self,
-        device_id: &str,
-        update: impl FnOnce(&mut LocalDeviceState),
-    ) -> bool {
-        let mut local = self.local_device.lock();
-        let Some(device) = local.as_mut().filter(|d| d.id == device_id) else {
-            return false;
-        };
-        update(device);
-        true
+    pub fn is_local_streaming_active(&self) -> bool {
+        let bands = self.vis_bands.lock().clone();
+        bands.is_some_and(|b| b.lock().is_active)
     }
 
     #[cfg(feature = "streaming")]
     pub fn set_local_device(&self, device_id: String) {
-        let mut local = self.local_device.lock();
-        *local = Some(LocalDeviceState {
+        *self.local_device.lock() = Some(LocalDeviceState {
             id: device_id,
             is_active: false,
         });
-        if let Some(ref bands) = self.vis_bands {
-            bands.lock().is_active = false;
-        }
+    }
+
+    #[cfg(feature = "streaming")]
+    pub fn is_current_local_device(&self, device_id: &str) -> bool {
+        self.local_device
+            .lock()
+            .as_ref()
+            .is_some_and(|d| d.id == device_id)
     }
 
     /// Updates whether the current integrated device's Connect session is active.
     /// Returns `true` if `device_id` matches the current integrated device.
     #[cfg(feature = "streaming")]
     pub fn set_local_device_active(&self, device_id: &str, active: bool) -> bool {
-        self.update_local_device(device_id, |device| {
-            device.is_active = active;
-            if !active {
-                if let Some(ref bands) = self.vis_bands {
-                    bands.lock().is_active = false;
-                }
-            }
-        })
-    }
-
-    /// Updates local audio-streaming activity for the current integrated device.
-    /// Returns `true` if `device_id` matches the current integrated device.
-    #[cfg(feature = "streaming")]
-    pub fn set_local_streaming_active(&self, device_id: &str, streaming: bool) -> bool {
-        self.update_local_device(device_id, |device| {
-            if streaming {
-                device.is_active = true;
-            }
-            if let Some(ref bands) = self.vis_bands {
-                bands.lock().is_active = streaming;
-            }
-        })
+        let mut local = self.local_device.lock();
+        let Some(device) = local.as_mut().filter(|d| d.id == device_id) else {
+            return false;
+        };
+        device.is_active = active;
+        true
     }
 
     #[cfg(all(feature = "streaming", feature = "media-control"))]
@@ -187,45 +159,34 @@ impl State {
 #[cfg(all(test, feature = "streaming"))]
 mod tests {
     use super::*;
-    use crate::ui::streaming::VisBands;
 
     #[test]
-    fn local_device_lifecycle_syncs_visualizer_and_ignores_retired_devices() {
+    fn local_device_lifecycle_ignores_retired_devices_without_visualization() {
         config::init_test_config();
-        let mut state = State::new(false, Arc::default());
-        let bands = Arc::new(Mutex::new(VisBands::default()));
-        state.vis_bands = Some(Arc::clone(&bands));
+        let state = State::new(false, Arc::default());
 
         state.set_local_device("dev-1".to_string());
-        assert!(!state.is_local_streaming_active());
         #[cfg(feature = "media-control")]
         assert!(!state.is_local_device_active(Some("dev-1")));
 
-        assert!(state.set_local_streaming_active("dev-1", true));
-        assert!(state.is_local_streaming_active());
+        assert!(state.set_local_device_active("dev-1", true));
         #[cfg(feature = "media-control")]
         assert!(state.is_local_device_active(Some("dev-1")));
 
-        // Replacing the local device during reconnect clears active and visualizer state immediately.
         state.set_local_device("dev-2".to_string());
-        assert!(!state.is_local_streaming_active());
+        assert!(!state.is_current_local_device("dev-1"));
         #[cfg(feature = "media-control")]
-        assert!(!state.is_local_device_active(Some("dev-1")));
+        assert!(!state.is_local_device_active(Some("dev-2")));
 
-        // Events from the retired device are ignored even after the new device starts playing.
-        assert!(state.set_local_streaming_active("dev-2", true));
-        assert!(!state.set_local_streaming_active("dev-1", false));
+        assert!(state.set_local_device_active("dev-2", true));
         assert!(!state.set_local_device_active("dev-1", false));
-        assert!(state.is_local_streaming_active());
         #[cfg(feature = "media-control")]
         {
             assert!(state.is_local_device_active(Some("dev-2")));
             assert!(!state.is_local_device_active(Some("dev-1")));
         }
 
-        // Deactivating the current device clears both active and visualizer state immediately.
         assert!(state.set_local_device_active("dev-2", false));
-        assert!(!state.is_local_streaming_active());
         #[cfg(feature = "media-control")]
         assert!(!state.is_local_device_active(Some("dev-2")));
     }
