@@ -24,6 +24,15 @@ pub use parking_lot::{Mutex, RwLock};
 /// Application's shared state
 pub type SharedState = Arc<State>;
 
+/// Tracks the integrated librespot device ID and whether its Connect session is currently active.
+#[cfg(feature = "streaming")]
+#[derive(Debug)]
+struct LocalDeviceState {
+    id: String,
+    #[cfg_attr(not(feature = "media-control"), allow(dead_code))]
+    is_active: bool,
+}
+
 /// Application's state
 pub struct State {
     pub ui: Mutex<UIState>,
@@ -36,6 +45,9 @@ pub struct State {
 
     #[cfg(feature = "streaming")]
     pub restart_integrated_client: tokio::sync::Notify,
+
+    #[cfg(feature = "streaming")]
+    local_device: Mutex<Option<LocalDeviceState>>,
 
     /// The current connection's visualization, if enabled.
     #[cfg(feature = "streaming")]
@@ -64,6 +76,8 @@ impl State {
             playback_changed: tokio::sync::Notify::new(),
             #[cfg(feature = "streaming")]
             restart_integrated_client: tokio::sync::Notify::new(),
+            #[cfg(feature = "streaming")]
+            local_device: Mutex::new(None),
             #[cfg(feature = "streaming")]
             vis_bands: Mutex::new(None),
 
@@ -100,5 +114,80 @@ impl State {
     pub fn is_local_streaming_active(&self) -> bool {
         let bands = self.vis_bands.lock().clone();
         bands.is_some_and(|b| b.lock().is_active)
+    }
+
+    #[cfg(feature = "streaming")]
+    pub fn set_local_device(&self, device_id: String) {
+        *self.local_device.lock() = Some(LocalDeviceState {
+            id: device_id,
+            is_active: false,
+        });
+    }
+
+    #[cfg(feature = "streaming")]
+    pub fn is_current_local_device(&self, device_id: &str) -> bool {
+        self.local_device
+            .lock()
+            .as_ref()
+            .is_some_and(|d| d.id == device_id)
+    }
+
+    /// Updates whether the current integrated device's Connect session is active.
+    /// Returns `true` if `device_id` matches the current integrated device.
+    #[cfg(feature = "streaming")]
+    pub fn set_local_device_active(&self, device_id: &str, active: bool) -> bool {
+        let mut local = self.local_device.lock();
+        let Some(device) = local.as_mut().filter(|d| d.id == device_id) else {
+            return false;
+        };
+        device.is_active = active;
+        true
+    }
+
+    #[cfg(all(feature = "streaming", feature = "media-control"))]
+    pub fn is_local_device_active(&self, device_id: Option<&str>) -> bool {
+        if !self.is_streaming_enabled() {
+            return false;
+        }
+        self.local_device
+            .lock()
+            .as_ref()
+            .is_some_and(|d| d.is_active && device_id == Some(d.id.as_str()))
+    }
+}
+
+#[cfg(all(test, feature = "streaming"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_device_lifecycle_ignores_retired_devices_without_visualization() {
+        config::init_test_config();
+        let state = State::new(false, Arc::default());
+
+        state.set_local_device("dev-1".to_string());
+        #[cfg(feature = "media-control")]
+        assert!(!state.is_local_device_active(Some("dev-1")));
+
+        assert!(state.set_local_device_active("dev-1", true));
+        #[cfg(feature = "media-control")]
+        assert!(state.is_local_device_active(Some("dev-1")));
+
+        state.set_local_device("dev-2".to_string());
+        assert!(!state.is_current_local_device("dev-1"));
+        #[cfg(feature = "media-control")]
+        assert!(!state.is_local_device_active(Some("dev-2")));
+
+        assert!(state.set_local_device_active("dev-2", true));
+        assert!(!state.set_local_device_active("dev-1", false));
+        #[cfg(feature = "media-control")]
+        {
+            assert!(state.is_local_device_active(Some("dev-2")));
+            assert!(!state.is_local_device_active(Some("dev-1")));
+        }
+
+        assert!(state.set_local_device_active("dev-2", false));
+        #[cfg(feature = "media-control")]
+        assert!(!state.is_local_device_active(Some("dev-2")));
     }
 }

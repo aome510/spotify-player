@@ -14,59 +14,88 @@ use crate::{
     utils::map_join,
 };
 
+fn should_sync_playback(
+    state: &SharedState,
+    playback: Option<&rspotify::model::CurrentPlaybackContext>,
+) -> bool {
+    if cfg!(target_os = "macos") {
+        #[cfg(feature = "streaming")]
+        {
+            state.is_local_device_active(playback.and_then(|p| p.device.id.as_deref()))
+        }
+        #[cfg(not(feature = "streaming"))]
+        {
+            let _ = (state, playback);
+            false
+        }
+    } else {
+        true
+    }
+}
+
 fn update_control_metadata(
     state: &SharedState,
     controls: &mut MediaControls,
     prev_info: &mut String,
+    was_local: &mut bool,
 ) -> Result<(), souvlaki::Error> {
     let player = state.player.read();
+    let playback = player.playback.as_ref();
+    let Some(item) = player
+        .currently_playing()
+        .filter(|_| should_sync_playback(state, playback))
+    else {
+        if *was_local {
+            controls.set_playback(MediaPlayback::Stopped)?;
+            controls.set_metadata(MediaMetadata::default())?;
+            prev_info.clear();
+            *was_local = false;
+        }
+        return Ok(());
+    };
+    *was_local = cfg!(target_os = "macos");
 
-    match player.currently_playing() {
-        None => {}
-        Some(item) => {
-            let progress = player
-                .playback_progress()
-                .and_then(|p| Some(MediaPosition(p.to_std().ok()?)));
+    let progress = player
+        .playback_progress()
+        .and_then(|p| Some(MediaPosition(p.to_std().ok()?)));
 
-            if player.playback.as_ref().expect("playback").is_playing {
-                controls.set_playback(MediaPlayback::Playing { progress })?;
-            } else {
-                controls.set_playback(MediaPlayback::Paused { progress })?;
+    if playback.is_some_and(|p| p.is_playing) {
+        controls.set_playback(MediaPlayback::Playing { progress })?;
+    } else {
+        controls.set_playback(MediaPlayback::Paused { progress })?;
+    }
+
+    match item {
+        rspotify::model::PlayableItem::Unknown(_) => {}
+        rspotify::model::PlayableItem::Track(track) => {
+            // only update metadata when the track information is changed
+            let track_info = format!("{}/{}", track.name, track.album.name);
+            if track_info != *prev_info {
+                controls.set_metadata(MediaMetadata {
+                    title: Some(&track.name),
+                    album: Some(&track.album.name),
+                    artist: Some(&map_join(&track.artists, |a| &a.name, ", ")),
+                    duration: track.duration.to_std().ok(),
+                    cover_url: utils::get_track_album_image_url(track),
+                })?;
+
+                *prev_info = track_info;
             }
+        }
+        rspotify::model::PlayableItem::Episode(episode) => {
+            // only update metadata when the episode information is changed
+            let episode_info = format!("{}/{}", episode.name, episode.show.name);
+            if episode_info != *prev_info {
+                controls.set_metadata(MediaMetadata {
+                    title: Some(&episode.name),
+                    album: Some(&episode.show.name),
+                    #[allow(deprecated)]
+                    artist: Some(&episode.show.publisher),
+                    duration: episode.duration.to_std().ok(),
+                    cover_url: utils::get_episode_show_image_url(episode),
+                })?;
 
-            match item {
-                rspotify::model::PlayableItem::Unknown(_) => {}
-                rspotify::model::PlayableItem::Track(track) => {
-                    // only update metadata when the track information is changed
-                    let track_info = format!("{}/{}", track.name, track.album.name);
-                    if track_info != *prev_info {
-                        controls.set_metadata(MediaMetadata {
-                            title: Some(&track.name),
-                            album: Some(&track.album.name),
-                            artist: Some(&map_join(&track.artists, |a| &a.name, ", ")),
-                            duration: track.duration.to_std().ok(),
-                            cover_url: utils::get_track_album_image_url(track),
-                        })?;
-
-                        *prev_info = track_info;
-                    }
-                }
-                rspotify::model::PlayableItem::Episode(episode) => {
-                    // only update metadata when the episode information is changed
-                    let episode_info = format!("{}/{}", episode.name, episode.show.name);
-                    if episode_info != *prev_info {
-                        controls.set_metadata(MediaMetadata {
-                            title: Some(&episode.name),
-                            album: Some(&episode.show.name),
-                            #[allow(deprecated)]
-                            artist: Some(&episode.show.publisher),
-                            duration: episode.duration.to_std().ok(),
-                            cover_url: utils::get_episode_show_image_url(episode),
-                        })?;
-
-                        *prev_info = episode_info;
-                    }
-                }
+                *prev_info = episode_info;
             }
         }
     }
@@ -174,19 +203,19 @@ pub fn start_event_watcher(
             tracing::error!("Failed to send media control request: {err:#}");
         }
     })?;
-    // For some reason, on startup, media playback needs to be initialized with `Playing`
-    // for the track metadata to be shown up on the MacOS media status bar.
-    controls.set_playback(MediaPlayback::Playing { progress: None })?;
+    // Start stopped so launching idle does not claim active OS playback before a track starts.
+    controls.set_playback(MediaPlayback::Stopped)?;
 
     // The below refresh duration should be no less than 1s to avoid **overloading** linux dbus
     // handler provided by the souvlaki library, which only handles an event every 1s.
     // [1]: https://github.com/Sinono3/souvlaki/blob/b4d47bb2797ffdd625c17192df640510466762e1/src/platform/linux/mod.rs#L450
     let refresh_duration = std::time::Duration::from_secs(1);
     let mut info = String::new();
+    let mut was_local = false;
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut volume = None;
     loop {
-        update_control_metadata(state, &mut controls, &mut info)?;
+        update_control_metadata(state, &mut controls, &mut info, &mut was_local)?;
         #[cfg(all(unix, not(target_os = "macos")))]
         update_control_volume(state, &mut controls, &mut volume)?;
         std::thread::sleep(refresh_duration);
