@@ -1,10 +1,27 @@
 # AGENTS.md
 
-This file guides coding agents when working in this repository.
+`spotify-player` is a Rust terminal client for Spotify Premium. It supports remote playback control, local streaming via librespot, a TUI, a CLI, and daemon mode.
 
-## Project Overview
+## Engineering principles
 
-`spotify-player` is a terminal Spotify client (requires Spotify Premium) written in Rust. It supports playback control, Spotify Connect, direct streaming via librespot, synced lyrics, desktop notifications, OS media controls, album art rendering, a daemon mode, and a full CLI interface.
+- Prefer the simplest design that satisfies the current requirements. Reuse existing mechanisms before adding abstractions, dependencies, or synchronization.
+- Identify who owns each piece of state, who can update it, and when it becomes invalid. Avoid a second source of truth.
+- Match guarantees to the data. For example, stale results must not overwrite live state, but a failed startup cache write should only log a warning.
+
+## Implementation workflow
+
+Keep straightforward changes lightweight. For substantial changes:
+
+1. **Understand the behavior.** Trace the affected paths, identify what must change and what must stay the same, and decide how to verify both. Clarify trade-offs that would change scope or user-visible behavior.
+2. **Plan and implement.** Outline the smallest coherent change. Check it against the architecture below, then implement it with focused tests. Leave unrelated cleanup out.
+3. **Review for regressions.** Trace a concrete failure scenario through the changed code. For async work, check what happens on failure, cancellation, or reconnect. Can a late result or an old connection affect its replacement?
+4. **Fix and recheck.** Address in-scope blockers, rerun affected checks, and review the fixes. Stop when no blockers remain; don't expand the change to resolve optional follow-ups.
+5. **Simplify and verify.** Remove unnecessary state, branches, and test scaffolding. Recheck behavior after cleanup and run the applicable checks below. Report what passed, what failed, and what still needs manual verification.
+
+### Review criteria
+
+- **Blockers:** Identify the trigger, violated requirement or invariant, and concrete impact. Support the finding with a reproduction, test, or code path.
+- **Follow-ups:** Separate optional improvements and unrelated pre-existing issues from regressions. Don't treat a documented trade-off as a defect unless the change breaks its assumptions.
 
 ## Architecture
 
@@ -100,35 +117,29 @@ flowchart TD
 
 The dispatcher deduplicates a whole context load by URI, including all pages. Opening Liked Tracks refreshes both the ordered context and `UserData::saved_tracks`. Repeated requests during a load queue one follow-up; a library edit also invalidates the active result. Check task ownership before publishing to memory, then write the best-effort startup cache in the background.
 
-### Feature flags
+## Testing and verification
 
-| Feature                                                                                                                                 | Effect                                                   |
-| --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `streaming`                                                                                                                             | librespot playback, Spotify Connect, audio visualization |
-| `rodio-backend`                                                                                                                         | Default audio sink (rodio)                               |
-| `alsa-backend`, `pulseaudio-backend`, `portaudio-backend`, `jackaudio-backend`, `rodiojack-backend`, `sdl-backend`, `gstreamer-backend` | Alternative audio sinks                                  |
-| `media-control`                                                                                                                         | OS media key integration                                 |
-| `image`                                                                                                                                 | Album art rendering                                      |
-| `sixel`                                                                                                                                 | Sixel terminal image protocol (extends `image`)          |
-| `pixelate`                                                                                                                              | Pixelated image rendering fallback (extends `image`)     |
-| `notify`                                                                                                                                | Desktop notifications                                    |
-| `daemon`                                                                                                                                | Daemonize mode (implies `streaming`)                     |
-| `fzf`                                                                                                                                   | Fuzzy search                                             |
+### Choosing tests
 
-Default: `rodio-backend` + `media-control`. Gate feature-specific code with `#[cfg(feature = "...")]`.
+- Cover distinct, observable behavior owned by this application. For a bug fix, show that the regression test fails before the fix and passes afterward when practical.
+- Extend an existing scenario when it covers the same behavior. Preserve distinct race, recovery, and lifecycle cases. Avoid tests for trivial accessors, debug formatting, or dependency internals.
+- Prefer deterministic checks: use `wiremock` for Spotify responses, paused Tokio time for async timers, and Ratatui's `TestBackend` for terminal rendering.
+- For performance claims, compare the same workload before and after. Distinguish simulated results from live Spotify, audio backend, or platform testing.
 
-## Verifying changes
+### Running checks
 
-CI treats all warnings as errors. Before committing, run what CI runs:
+Run targeted tests while iterating. Before committing Rust changes, run the Rust checks from [CI](.github/workflows/ci.yml):
 
 ```sh
-cargo fmt --all                      # CI checks: cargo fmt --all -- --check
+cargo fmt --all -- --check
 cargo test --no-default-features --features rodio-backend,media-control,image,notify,fzf
 cargo clippy --no-default-features --features rodio-backend,media-control,image,notify,fzf -- -D warnings
 cargo clippy --no-default-features -- -D warnings   # core paths, no features
 ```
 
-When fixing no-feature clippy warnings, you may need `#[allow(dead_code)]` / `#[allow(unused_variables)]` on items only used in feature-gated paths. If you touch `daemon`/`streaming` code, add `daemon` to the feature list above to lint those paths too.
+- CI's feature set differs from the [Cargo defaults](spotify_player/Cargo.toml) (`rodio-backend`, `media-control`, `rustls-tls`). Gate feature-specific code with `#[cfg(feature = "...")]` and check affected paths with the feature enabled and disabled.
+- For `streaming` or `daemon` changes, also run Clippy with `daemon` added to the CI feature list. Both `daemon` and audio backends enable `streaming`.
+- For documentation-only changes, run `typos` on the edited files; skip Rust checks.
 
 ## Conventions
 
@@ -156,16 +167,15 @@ tracing::debug!("{value:?}");
 
 ### Comments and doc comments
 
-- Reserve comments for non-obvious intent: invariants, ordering constraints, workarounds, edge cases.
-- Do not narrate the implementation. A doc comment states a type/function's purpose and contract (what callers need to know); leave the mechanics — which branch does what, field-by-field behaviour, control flow — to the code itself. Implementation rationale belongs in a focused inline comment at the relevant line, not in the doc comment.
-- Keep comments concise and clear, avoid long paragraphs and try to keep comments up to date with code changes.
+- Use doc comments for a type or function's purpose and contract, not a walkthrough of its implementation.
+- Explain non-obvious invariants, ordering constraints, and intentional limitations near the relevant code. Preserve useful rationale during refactors and update it when assumptions change.
 
 ## Keeping docs up to date
 
-`README.md` and `docs/config.md` are the primary user-facing references. Update them on any user-visible change:
+Update the relevant user-facing references when behavior changes:
 
-- **New feature / config option** — describe it in `README.md` (`Features`, `Configuration`, …), document the field in `docs/config.md`, and update `examples/app.toml` if applicable.
-- **Changed / removed behaviour** — update affected tables, command descriptions, and usage examples in both files.
+- **Features and behavior** — update affected descriptions, tables, and examples in `README.md`.
+- **Configuration** — document fields and defaults in `docs/config.md` and update `examples/app.toml` where applicable.
 - **New feature flag** — add it to the feature-flags table in `README.md`.
 - **New CLI subcommand** — document it under the CLI section of `README.md`.
 
@@ -177,9 +187,15 @@ Keep this `AGENTS.md` in sync when project structure, architecture, or conventio
 2. Add a default keybinding in `config/keymap.rs`.
 3. Update the command table in `README.md`.
 
-## Writing PR descriptions
+## Working with pull requests
 
-Base the description on the actual branch diff (`git diff master...<branch>`), not assumptions. Keep it clear and concise:
+- Confirm the target worktree and branch before editing. Keep reviews read-only and local drafts uncommitted unless asked otherwise.
+- When asked to update a PR, check that its title and description still match the final diff against its actual base (`git diff origin/master...HEAD` for `master`).
+- Report remote CI status separately from local checks. Don't wait for CI unless requested.
+
+### Writing PR descriptions
+
+Keep the description clear and concise:
 
 - **Summary** — 2-4 sentences: what problem the change solves and the approach. State the _why_ (the prior behaviour / bug) before the _what_.
 - **Changes** — a bullet per logical change, each tagged with the affected module/file. Lead with the user-facing or architectural change, not mechanical edits.
