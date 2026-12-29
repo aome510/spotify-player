@@ -30,7 +30,7 @@ enum PlaybackLocation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaybackSyncAction {
     Update { is_playing: bool },
-    PauseAndClear,
+    StopAndClear,
     Skip,
 }
 
@@ -48,7 +48,7 @@ fn decide_playback_sync(
     match (scope, location) {
         (SyncScope::LocalOnly, PlaybackLocation::None | PlaybackLocation::Remote { .. }) => {
             if was_local {
-                PlaybackSyncAction::PauseAndClear
+                PlaybackSyncAction::StopAndClear
             } else {
                 PlaybackSyncAction::Skip
             }
@@ -67,14 +67,8 @@ fn is_playback_on_local_device(
 ) -> bool {
     #[cfg(feature = "streaming")]
     {
-        if !state.is_streaming_enabled() {
-            return false;
-        }
-        let local_device_id = state.local_device_id.lock();
-        let Some(local_id) = local_device_id.as_deref() else {
-            return false;
-        };
-        playback.is_some_and(|p| p.device.id.as_deref() == Some(local_id))
+        let device_id = playback.and_then(|p| p.device.id.as_deref());
+        state.is_local_device_active(device_id)
     }
     #[cfg(not(feature = "streaming"))]
     {
@@ -103,8 +97,8 @@ fn update_control_metadata(
 
     match decide_playback_sync(SYNC_SCOPE, location, *was_local) {
         PlaybackSyncAction::Skip => {}
-        PlaybackSyncAction::PauseAndClear => {
-            controls.set_playback(MediaPlayback::Paused { progress: None })?;
+        PlaybackSyncAction::StopAndClear => {
+            controls.set_playback(MediaPlayback::Stopped)?;
             controls.set_metadata(MediaMetadata::default())?;
             prev_info.clear();
             *was_local = false;
@@ -263,8 +257,8 @@ pub fn start_event_watcher(
             tracing::error!("Failed to send media control request: {err:#}");
         }
     })?;
-    // Start paused so launching idle does not claim active OS playback before a track starts.
-    controls.set_playback(MediaPlayback::Paused { progress: None })?;
+    // Start stopped so launching idle does not claim active OS playback before a track starts.
+    controls.set_playback(MediaPlayback::Stopped)?;
 
     // The below refresh duration should be no less than 1s to avoid **overloading** linux dbus
     // handler provided by the souvlaki library, which only handles an event every 1s.
@@ -430,18 +424,18 @@ mod tests {
     }
 
     #[test]
-    fn leaving_local_device_pauses_once_then_skips() {
+    fn leaving_local_device_stops_once_then_skips() {
         assert_eq!(
             decide_playback_sync(
                 SyncScope::LocalOnly,
                 PlaybackLocation::Remote { is_playing: true },
                 true
             ),
-            PlaybackSyncAction::PauseAndClear
+            PlaybackSyncAction::StopAndClear
         );
         assert_eq!(
             decide_playback_sync(SyncScope::LocalOnly, PlaybackLocation::None, true),
-            PlaybackSyncAction::PauseAndClear
+            PlaybackSyncAction::StopAndClear
         );
         assert_eq!(
             decide_playback_sync(SyncScope::LocalOnly, PlaybackLocation::None, false),
@@ -463,5 +457,36 @@ mod tests {
             decide_playback_sync(SyncScope::AllDevices, PlaybackLocation::None, false),
             PlaybackSyncAction::Skip
         );
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn local_device_tracking_ignores_inactive_and_retired_sessions() {
+        use super::is_playback_on_local_device;
+        use crate::{config, state::State};
+        use std::sync::Arc;
+
+        config::init_test_config();
+        let state = Arc::new(State::new(false, Arc::default()));
+        let playback = crate::client::tests::local_playback();
+
+        state.set_local_device("local".to_string());
+        assert!(!is_playback_on_local_device(&state, Some(&playback)));
+
+        state.set_local_device_active("local", true);
+        assert!(is_playback_on_local_device(&state, Some(&playback)));
+
+        // Disconnecting immediately treats a stale local playback snapshot as non-local.
+        state.set_local_device_active("local", false);
+        assert!(!is_playback_on_local_device(&state, Some(&playback)));
+
+        // Reconnecting replaces the device ID; late events from the retired session are ignored.
+        let mut new_playback = playback.clone();
+        new_playback.device.id = Some("local-2".to_string());
+        state.set_local_device("local-2".to_string());
+        state.set_local_device_active("local-2", true);
+        state.set_local_device_active("local", false);
+        assert!(is_playback_on_local_device(&state, Some(&new_playback)));
+        assert!(!is_playback_on_local_device(&state, Some(&playback)));
     }
 }

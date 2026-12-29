@@ -156,6 +156,13 @@ fn execute_player_event_hook_command(
     Ok(())
 }
 
+enum LocalConnectionEvent {
+    Connected,
+    Disconnected,
+    Stopped,
+    Other,
+}
+
 /// Create a new streaming connection
 pub async fn new_connection(
     client: AppClient,
@@ -239,12 +246,21 @@ pub async fn new_connection(
         configs.app_config.pause_on_startup && IS_FIRST_CONNECTION.swap(false, Ordering::SeqCst);
 
     let state_for_device = Arc::clone(&state);
+    let device_id = session.device_id().to_string();
     let player_event_task = tokio::task::spawn({
         let mut channel = player.get_player_event_channel();
+        let device_id = device_id.clone();
         async move {
             let mut pause_armed = pause_on_startup;
             while let Some(event) = channel.recv().await {
-                let is_stopped = matches!(event, player::PlayerEvent::Stopped { .. });
+                let conn_event = match &event {
+                    player::PlayerEvent::SessionConnected { .. } => LocalConnectionEvent::Connected,
+                    player::PlayerEvent::SessionDisconnected { .. } => {
+                        LocalConnectionEvent::Disconnected
+                    }
+                    player::PlayerEvent::Stopped { .. } => LocalConnectionEvent::Stopped,
+                    _ => LocalConnectionEvent::Other,
+                };
                 // Suppress Spotify's auto-resume of the previous session on
                 // startup. The `librespot` connect transfer finalizes the
                 // play state asynchronously, so a single reactive pause is not
@@ -282,14 +298,10 @@ pub async fn new_connection(
                         tracing::info!("Got a new player event: {event:?}");
                         match event {
                             PlayerEvent::Playing { .. } => {
-                                if let Some(ref bands) = state.vis_bands {
-                                    bands.lock().is_active = true;
-                                }
+                                state.set_local_streaming_active(&device_id, true);
                             }
                             PlayerEvent::Paused { .. } => {
-                                if let Some(ref bands) = state.vis_bands {
-                                    bands.lock().is_active = false;
-                                }
+                                state.set_local_streaming_active(&device_id, false);
                             }
                             _ => {}
                         }
@@ -304,15 +316,22 @@ pub async fn new_connection(
                             }
                         }
                     }
-                    Ok(None) => {
-                        // Refresh playback state when librespot stops (e.g., remote transfer) even if polling is disabled.
-                        if is_stopped {
-                            if let Some(ref bands) = state.vis_bands {
-                                bands.lock().is_active = false;
-                            }
-                            state.playback_changed.notify_one();
+                    Ok(None) => match conn_event {
+                        LocalConnectionEvent::Connected => {
+                            state.set_local_device_active(&device_id, true);
                         }
-                    }
+                        LocalConnectionEvent::Disconnected => {
+                            if state.set_local_device_active(&device_id, false) {
+                                state.playback_changed.notify_one();
+                            }
+                        }
+                        LocalConnectionEvent::Stopped => {
+                            if state.set_local_streaming_active(&device_id, false) {
+                                state.playback_changed.notify_one();
+                            }
+                        }
+                        LocalConnectionEvent::Other => {}
+                    },
                 }
             }
         }
@@ -320,17 +339,17 @@ pub async fn new_connection(
 
     tracing::info!("Starting an integrated Spotify player using librespot's spirc protocol");
 
-    let device_id = session.device_id().to_string();
     let (spirc, spirc_task) = Spirc::new(connect_config, session, creds, player, mixer)
         .await
         .context("initialize spirc")?;
-    *state_for_device.local_device_id.lock() = Some(device_id);
+    state_for_device.set_local_device(device_id.clone());
 
     tokio::task::spawn(async move {
         tokio::select! {
             () = spirc_task => {},
             _ = player_event_task => {}
         }
+        state_for_device.set_local_device_active(&device_id, false);
     });
 
     tracing::info!("New streaming connection has been established!");
