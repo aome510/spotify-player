@@ -119,6 +119,20 @@ impl State {
     }
 
     #[cfg(feature = "streaming")]
+    fn update_local_device(
+        &self,
+        device_id: &str,
+        update: impl FnOnce(&mut LocalDeviceState),
+    ) -> bool {
+        let mut local = self.local_device.lock();
+        let Some(device) = local.as_mut().filter(|d| d.id == device_id) else {
+            return false;
+        };
+        update(device);
+        true
+    }
+
+    #[cfg(feature = "streaming")]
     pub fn set_local_device(&self, device_id: String) {
         let mut local = self.local_device.lock();
         *local = Some(LocalDeviceState {
@@ -134,40 +148,28 @@ impl State {
     /// Returns `true` if `device_id` matches the current integrated device.
     #[cfg(feature = "streaming")]
     pub fn set_local_device_active(&self, device_id: &str, active: bool) -> bool {
-        let mut local = self.local_device.lock();
-        let Some(ref mut device) = *local else {
-            return false;
-        };
-        if device.id != device_id {
-            return false;
-        }
-        device.is_active = active;
-        if !active {
-            if let Some(ref bands) = self.vis_bands {
-                bands.lock().is_active = false;
+        self.update_local_device(device_id, |device| {
+            device.is_active = active;
+            if !active {
+                if let Some(ref bands) = self.vis_bands {
+                    bands.lock().is_active = false;
+                }
             }
-        }
-        true
+        })
     }
 
     /// Updates local audio-streaming activity for the current integrated device.
     /// Returns `true` if `device_id` matches the current integrated device.
     #[cfg(feature = "streaming")]
     pub fn set_local_streaming_active(&self, device_id: &str, streaming: bool) -> bool {
-        let mut local = self.local_device.lock();
-        let Some(ref mut device) = *local else {
-            return false;
-        };
-        if device.id != device_id {
-            return false;
-        }
-        if streaming {
-            device.is_active = true;
-        }
-        if let Some(ref bands) = self.vis_bands {
-            bands.lock().is_active = streaming;
-        }
-        true
+        self.update_local_device(device_id, |device| {
+            if streaming {
+                device.is_active = true;
+            }
+            if let Some(ref bands) = self.vis_bands {
+                bands.lock().is_active = streaming;
+            }
+        })
     }
 
     #[cfg(all(feature = "streaming", feature = "media-control"))]
@@ -196,22 +198,35 @@ mod tests {
 
         state.set_local_device("dev-1".to_string());
         assert!(!state.is_local_streaming_active());
+        #[cfg(feature = "media-control")]
+        assert!(!state.is_local_device_active(Some("dev-1")));
 
         assert!(state.set_local_streaming_active("dev-1", true));
         assert!(state.is_local_streaming_active());
+        #[cfg(feature = "media-control")]
+        assert!(state.is_local_device_active(Some("dev-1")));
 
-        // Replacing the local device during reconnect clears visualizer activity immediately.
+        // Replacing the local device during reconnect clears active and visualizer state immediately.
         state.set_local_device("dev-2".to_string());
         assert!(!state.is_local_streaming_active());
+        #[cfg(feature = "media-control")]
+        assert!(!state.is_local_device_active(Some("dev-1")));
 
         // Events from the retired device are ignored even after the new device starts playing.
         assert!(state.set_local_streaming_active("dev-2", true));
         assert!(!state.set_local_streaming_active("dev-1", false));
         assert!(!state.set_local_device_active("dev-1", false));
         assert!(state.is_local_streaming_active());
+        #[cfg(feature = "media-control")]
+        {
+            assert!(state.is_local_device_active(Some("dev-2")));
+            assert!(!state.is_local_device_active(Some("dev-1")));
+        }
 
-        // Deactivating the current device clears visualizer activity too.
+        // Deactivating the current device clears both active and visualizer state immediately.
         assert!(state.set_local_device_active("dev-2", false));
         assert!(!state.is_local_streaming_active());
+        #[cfg(feature = "media-control")]
+        assert!(!state.is_local_device_active(Some("dev-2")));
     }
 }

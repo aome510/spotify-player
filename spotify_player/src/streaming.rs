@@ -115,7 +115,7 @@ fn spotify_id_to_playable_id(uri: &spotify_uri::SpotifyUri) -> anyhow::Result<Pl
 }
 
 impl PlayerEvent {
-    pub fn from_librespot_player_event(e: player::PlayerEvent) -> anyhow::Result<Option<Self>> {
+    pub fn from_librespot_player_event(e: &player::PlayerEvent) -> anyhow::Result<Option<Self>> {
         Ok(match e {
             player::PlayerEvent::TrackChanged { audio_item } => Some(PlayerEvent::Changed {
                 playable_id: spotify_id_to_playable_id(&audio_item.track_id)?,
@@ -125,22 +125,22 @@ impl PlayerEvent {
                 position_ms,
                 ..
             } => Some(PlayerEvent::Playing {
-                playable_id: spotify_id_to_playable_id(&track_id)?,
-                position_ms,
+                playable_id: spotify_id_to_playable_id(track_id)?,
+                position_ms: *position_ms,
             }),
             player::PlayerEvent::Paused {
                 track_id,
                 position_ms,
                 ..
             } => Some(PlayerEvent::Paused {
-                playable_id: spotify_id_to_playable_id(&track_id)?,
-                position_ms,
+                playable_id: spotify_id_to_playable_id(track_id)?,
+                position_ms: *position_ms,
             }),
             player::PlayerEvent::EndOfTrack { track_id, .. } => Some(PlayerEvent::EndOfTrack {
-                playable_id: spotify_id_to_playable_id(&track_id)?,
+                playable_id: spotify_id_to_playable_id(track_id)?,
             }),
             player::PlayerEvent::VolumeChanged { volume } => Some(PlayerEvent::VolumeChanged {
-                volume_percent: (f64::from(volume) * 100.0 / f64::from(u16::MAX)).round() as u8,
+                volume_percent: (f64::from(*volume) * 100.0 / f64::from(u16::MAX)).round() as u8,
             }),
             _ => None,
         })
@@ -154,13 +154,6 @@ fn execute_player_event_hook_command(
     cmd.execute(Some(event.args()))?;
 
     Ok(())
-}
-
-enum LocalConnectionEvent {
-    Connected,
-    Disconnected,
-    Stopped,
-    Other,
 }
 
 /// Create a new streaming connection
@@ -245,22 +238,14 @@ pub async fn new_connection(
     let pause_on_startup =
         configs.app_config.pause_on_startup && IS_FIRST_CONNECTION.swap(false, Ordering::SeqCst);
 
-    let state_for_device = Arc::clone(&state);
     let device_id = session.device_id().to_string();
     let player_event_task = tokio::task::spawn({
         let mut channel = player.get_player_event_channel();
+        let state = Arc::clone(&state);
         let device_id = device_id.clone();
         async move {
             let mut pause_armed = pause_on_startup;
             while let Some(event) = channel.recv().await {
-                let conn_event = match &event {
-                    player::PlayerEvent::SessionConnected { .. } => LocalConnectionEvent::Connected,
-                    player::PlayerEvent::SessionDisconnected { .. } => {
-                        LocalConnectionEvent::Disconnected
-                    }
-                    player::PlayerEvent::Stopped { .. } => LocalConnectionEvent::Stopped,
-                    _ => LocalConnectionEvent::Other,
-                };
                 // Suppress Spotify's auto-resume of the previous session on
                 // startup. The `librespot` connect transfer finalizes the
                 // play state asynchronously, so a single reactive pause is not
@@ -290,7 +275,7 @@ pub async fn new_connection(
                     }
                 }
 
-                match PlayerEvent::from_librespot_player_event(event) {
+                match PlayerEvent::from_librespot_player_event(&event) {
                     Err(err) => {
                         tracing::warn!("Failed to convert a `librespot` player event into `spotify_player` player event: {err:#}");
                     }
@@ -316,21 +301,21 @@ pub async fn new_connection(
                             }
                         }
                     }
-                    Ok(None) => match conn_event {
-                        LocalConnectionEvent::Connected => {
+                    Ok(None) => match event {
+                        player::PlayerEvent::SessionConnected { .. } => {
                             state.set_local_device_active(&device_id, true);
                         }
-                        LocalConnectionEvent::Disconnected => {
-                            if state.set_local_device_active(&device_id, false) {
-                                state.playback_changed.notify_one();
-                            }
+                        player::PlayerEvent::SessionDisconnected { .. }
+                            if state.set_local_device_active(&device_id, false) =>
+                        {
+                            state.playback_changed.notify_one();
                         }
-                        LocalConnectionEvent::Stopped => {
-                            if state.set_local_streaming_active(&device_id, false) {
-                                state.playback_changed.notify_one();
-                            }
+                        player::PlayerEvent::Stopped { .. }
+                            if state.set_local_streaming_active(&device_id, false) =>
+                        {
+                            state.playback_changed.notify_one();
                         }
-                        LocalConnectionEvent::Other => {}
+                        _ => {}
                     },
                 }
             }
@@ -342,14 +327,14 @@ pub async fn new_connection(
     let (spirc, spirc_task) = Spirc::new(connect_config, session, creds, player, mixer)
         .await
         .context("initialize spirc")?;
-    state_for_device.set_local_device(device_id.clone());
+    state.set_local_device(device_id.clone());
 
     tokio::task::spawn(async move {
         tokio::select! {
             () = spirc_task => {},
             _ = player_event_task => {}
         }
-        state_for_device.set_local_device_active(&device_id, false);
+        state.set_local_device_active(&device_id, false);
     });
 
     tracing::info!("New streaming connection has been established!");
