@@ -276,18 +276,12 @@ pub async fn new_connection(
                     }
                     Ok(Some(event)) => {
                         tracing::info!("Got a new player event: {event:?}");
-                        match event {
-                            PlayerEvent::Playing { .. } => {
-                                if let Some(ref bands) = vis_bands {
-                                    bands.lock().is_active = true;
-                                }
+                        if let Some(bands) = &vis_bands {
+                            match event {
+                                PlayerEvent::Playing { .. } => bands.lock().is_active = true,
+                                PlayerEvent::Paused { .. } => bands.lock().is_active = false,
+                                _ => {}
                             }
-                            PlayerEvent::Paused { .. } => {
-                                if let Some(ref bands) = vis_bands {
-                                    bands.lock().is_active = false;
-                                }
-                            }
-                            _ => {}
                         }
                         state.playback_changed.notify_one();
 
