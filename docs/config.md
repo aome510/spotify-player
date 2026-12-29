@@ -164,10 +164,10 @@ The `[layout]` section configures the UI layout:
 
 | Option                     | Description                                          | Default |
 | -------------------------- | ---------------------------------------------------- | ------- |
-| `library.album_percent`    | Percentage of the album window in the library.       | `40`    |
-| `library.playlist_percent` | Percentage of the playlist window in the library.    | `40`    |
-| `playback_window_position` | Position of the playback window (`Top` or `Bottom`). | `Top`   |
-| `playback_window_height`   | Height of the playback window.                       | `6`     |
+| `library.album_percent`    | Percentage of the album window in the library (`album_percent + playlist_percent <= 99`).    | `40`    |
+| `library.playlist_percent` | Percentage of the playlist window in the library (`album_percent + playlist_percent <= 99`). | `40`    |
+| `playback_window_position` | Position of the playback window (`Top` or `Bottom`).                                         | `Top`   |
+| `playback_window_height`   | Height of the playback window (`1`–`65525`).                                                 | `6`     |
 
 Example:
 
