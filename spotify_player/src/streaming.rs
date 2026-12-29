@@ -332,10 +332,7 @@ pub async fn new_connection(
 
     let task_bands = vis_bands.clone();
     tokio::task::spawn(async move {
-        tokio::select! {
-            () = spirc_task => {},
-            _ = player_event_task => {}
-        }
+        wait_for_connection_shutdown(std::pin::pin!(spirc_task), player_event_task).await;
         state.set_local_device_active(&device_id, false);
         if let Some(bands) = task_bands {
             bands.lock().is_active = false;
@@ -345,4 +342,40 @@ pub async fn new_connection(
     tracing::info!("New streaming connection has been established!");
 
     Ok((spirc, vis_bands))
+}
+
+async fn wait_for_connection_shutdown(
+    spirc_task: impl std::future::Future<Output = ()>,
+    mut player_event_task: tokio::task::JoinHandle<()>,
+) {
+    let result = tokio::select! {
+        () = spirc_task => {
+            // Dropping the handle would let late events reactivate playback after cleanup.
+            player_event_task.abort();
+            player_event_task.await
+        }
+        result = &mut player_event_task => result,
+    };
+    if let Err(err) = result {
+        if !err.is_cancelled() {
+            tracing::error!("Player event task failed: {err:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spirc_shutdown_stops_player_events_before_cleanup() {
+        let (playing, event) = tokio::sync::oneshot::channel::<()>();
+        let player_event_task = tokio::spawn(async move {
+            event.await.unwrap();
+        });
+
+        wait_for_connection_shutdown(std::future::ready(()), player_event_task).await;
+
+        assert!(playing.send(()).is_err(), "late Playing event was accepted");
+    }
 }
