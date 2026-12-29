@@ -159,15 +159,24 @@ pub fn render_table_window(
 pub fn to_bidi_string(s: &str) -> String {
     let bidi_info = BidiInfo::new(s, None);
 
-    let bidi_string = if bidi_info.has_rtl() && !bidi_info.paragraphs.is_empty() {
-        bidi_info
-            .reorder_line(&bidi_info.paragraphs[0], 0..s.len())
-            .into_owned()
-    } else {
-        s.to_string()
-    };
+    if !bidi_info.has_rtl() || bidi_info.paragraphs.is_empty() {
+        return s.to_string();
+    }
 
-    bidi_string
+    let mut result = String::with_capacity(s.len());
+    for para in &bidi_info.paragraphs {
+        let mut line_end = para.range.end;
+        // Keep trailing paragraph separators at the end of the paragraph
+        // instead of letting RTL reordering move them to the front.
+        while line_end > para.range.start
+            && bidi_info.original_classes[line_end - 1] == unicode_bidi::BidiClass::B
+        {
+            line_end -= 1;
+        }
+        result.push_str(&bidi_info.reorder_line(para, para.range.start..line_end));
+        result.push_str(&s[line_end..para.range.end]);
+    }
+    result
 }
 
 /// formats genres depending on the number of genres and `genre_num`
@@ -229,6 +238,19 @@ mod tests {
             })
             .unwrap();
         (terminal.backend().buffer().clone(), state)
+    }
+
+    #[test]
+    fn to_bidi_string_reorders_each_paragraph_independently() {
+        assert_eq!(to_bidi_string(""), "");
+        assert_eq!(to_bidi_string("hello world"), "hello world");
+        assert_eq!(to_bidi_string("שלום"), "םולש");
+        assert_eq!(to_bidi_string("שלום\nעולם"), "םולש\nםלוע");
+        assert_eq!(to_bidi_string("שלום\nhello"), "םולש\nhello");
+        assert_eq!(to_bidi_string("hello\nשלום"), "hello\nםולש");
+        assert_eq!(to_bidi_string("שלום\r\nעולם"), "םולש\r\nםלוע");
+        assert_eq!(to_bidi_string("שלום\n\nעולם"), "םולש\n\nםלוע");
+        assert_eq!(to_bidi_string("שלום\n"), "םולש\n");
     }
 
     #[test]
