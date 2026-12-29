@@ -1504,6 +1504,9 @@ impl AppClient {
                 };
                 let stride = next - offset;
                 offset = next;
+                if offset >= end {
+                    break 'paging;
+                }
                 if stride != page_size {
                     // Replan misaligned offsets, but don't treat one short page as a new limit.
                     page_size = page_size.min(page.limit as usize);
@@ -1512,7 +1515,9 @@ impl AppClient {
             }
             n_jobs = (n_jobs + 1).min(MAX_PARALLEL);
         }
-        all_items.truncate(end);
+        if let Some(max_items) = max_items {
+            all_items.truncate(max_items);
+        }
         Ok(all_items)
     }
 
@@ -2030,6 +2035,23 @@ pub(crate) mod tests {
         })
     }
 
+    async fn expect_page(
+        server: &MockServer,
+        url: &str,
+        offset: usize,
+        limit: usize,
+        body: serde_json::Value,
+    ) {
+        Mock::given(method("GET"))
+            .and(path(url))
+            .and(query_param("offset", offset.to_string()))
+            .and(query_param("limit", limit.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn pagination_reuses_playlist_items_and_preserves_order_across_pages() {
         let server = MockServer::start().await;
@@ -2092,14 +2114,7 @@ pub(crate) mod tests {
             for limit in limits {
                 let end = offset + limit;
                 let page = page_response(offset, limit, total, (offset..end).collect::<Vec<_>>());
-                Mock::given(method("GET"))
-                    .and(path("/v1/me/top/tracks"))
-                    .and(query_param("offset", offset.to_string()))
-                    .and(query_param("limit", limit.to_string()))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(page))
-                    .expect(1)
-                    .mount(&server)
-                    .await;
+                expect_page(&server, "/v1/me/top/tracks", offset, limit, page).await;
                 offset = end;
             }
             let items = app
@@ -2120,14 +2135,14 @@ pub(crate) mod tests {
             page_response(0, 2, 4, [Some(1), None]),
         )
         .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/me/tracks"))
-            .and(query_param("offset", "2"))
-            .and(query_param("limit", "2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page_response(2, 2, 4, [3, 4])))
-            .expect(1)
-            .mount(&server)
-            .await;
+        expect_page(
+            &server,
+            "/v1/me/tracks",
+            2,
+            2,
+            page_response(2, 2, 4, [3, 4]),
+        )
+        .await;
         assert_eq!(
             app.all_paging_items::<usize>("me/tracks", 50, None, None)
                 .await
@@ -2149,25 +2164,87 @@ pub(crate) mod tests {
                 expect_get(&server, "/v1/albums/id/tracks", first).await;
                 None
             };
-            Mock::given(method("GET"))
-                .and(path("/v1/albums/id/tracks"))
-                .and(query_param("offset", "2"))
-                .and(query_param("limit", "3"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(page_response(
-                    2,
-                    3,
-                    5,
-                    [3, 4, 5],
-                )))
-                .expect(1)
-                .mount(&server)
-                .await;
+            expect_page(
+                &server,
+                "/v1/albums/id/tracks",
+                2,
+                3,
+                page_response(2, 3, 5, [3, 4, 5]),
+            )
+            .await;
             let items = app
                 .all_paging_items::<usize>("albums/id/tracks", 50, page.as_mut(), None)
                 .await
                 .unwrap();
             assert_eq!(items, [1, 2, 3, 4, 5]);
         }
+
+        // A short page inside a parallel batch discards misaligned prefetched pages without shrinking page_size.
+        let server = MockServer::start().await;
+        let (app, _) = mock_app(&server).await;
+        let mut first = serde_json::from_value(page_response(0, 2, 6, [1, 2])).unwrap();
+        let mut short = page_response(2, 1, 6, [3]);
+        short["limit"] = 2.into();
+        for (offset, limit, body) in [
+            (2, 2, short),
+            (4, 2, page_response(4, 2, 6, [5, 6])),
+            (3, 2, page_response(3, 2, 6, [4, 5])),
+            (5, 1, page_response(5, 1, 6, [6])),
+        ] {
+            expect_page(&server, "/v1/albums/id/tracks", offset, limit, body).await;
+        }
+        assert_eq!(
+            app.all_paging_items::<usize>("albums/id/tracks", 2, Some(&mut first), None)
+                .await
+                .unwrap(),
+            [1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[tokio::test]
+    async fn pagination_does_not_truncate_uncapped_results_when_total_shrinks() {
+        let server = MockServer::start().await;
+        let (app, _) = mock_app(&server).await;
+        let mut first = serde_json::from_value(page_response(0, 2, 6, [1, 2])).unwrap();
+        let mut shrunk = page_response(2, 2, 6, [3, 4]);
+        shrunk["total"] = 3.into();
+        expect_page(&server, "/v1/albums/id/tracks", 2, 2, shrunk).await;
+        expect_page(
+            &server,
+            "/v1/albums/id/tracks",
+            4,
+            2,
+            page_response(4, 2, 3, [5]),
+        )
+        .await;
+        assert_eq!(
+            app.all_paging_items::<usize>("albums/id/tracks", 2, Some(&mut first), None)
+                .await
+                .unwrap(),
+            [1, 2, 3, 4]
+        );
+    }
+
+    #[tokio::test]
+    async fn pagination_fetches_offset_zero_when_embedded_page_is_count_only() {
+        let server = MockServer::start().await;
+        let (app, _) = mock_app(&server).await;
+        let mut count_only =
+            serde_json::from_value(page_response(0, 0, 2, Vec::<usize>::new())).unwrap();
+        expect_page(
+            &server,
+            "/v1/albums/id/tracks",
+            0,
+            50,
+            page_response(0, 50, 2, [1, 2]),
+        )
+        .await;
+        assert_eq!(
+            app.all_paging_items::<usize>("albums/id/tracks", 50, Some(&mut count_only), None)
+                .await
+                .unwrap(),
+            [1, 2]
+        );
     }
 
     #[tokio::test]

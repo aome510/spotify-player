@@ -1133,7 +1133,6 @@ mod tests {
         let mut track = serde_json::to_value(local_playback()).unwrap()["item"].clone();
         track["id"] = "liked".into();
         page["items"] = serde_json::json!([{"track": track, "added_at": "2025-01-01T00:00:00Z"}]);
-        page["total"] = 1.into();
         let mut dispatcher = RequestDispatcher::new(&client, &state);
         let request = ClientRequest::GetContext(ContextId::Tracks(USER_LIKED_TRACKS_ID.clone()));
         let id = TrackId::from_id("liked").unwrap();
