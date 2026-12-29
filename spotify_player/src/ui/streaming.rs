@@ -28,9 +28,15 @@ const MAX_FREQ: f32 = 16_000.0;
 /// Bands are tilted by +3 dB per octave around this frequency. Music loses about
 /// that much as frequency rises, so without the tilt the chart always leans left.
 const TILT_PIVOT_FREQ: f32 = 1_000.0;
-/// Cap on analyzed frames waiting to be shown (3 s of audio). Nothing takes
-/// frames off the queue while the chart is not drawn, e.g. in daemon mode.
-const MAX_PENDING_FRAMES: usize = 1024;
+const SAMPLE_RATE: f32 = librespot_playback::SAMPLE_RATE as f32;
+const MAX_OUTPUT_LATENCY: Duration = Duration::from_secs(5);
+/// Bound drift between the device clock and the monotonic clock during gapless playback.
+const MAX_BACKEND_QUEUE: Duration = Duration::from_secs(1);
+/// Keep another second of history for slow renders, even at the maximum delay.
+const MAX_PENDING_FRAMES: usize = ((MAX_OUTPUT_LATENCY.as_secs() + MAX_BACKEND_QUEUE.as_secs() + 1)
+    as usize
+    * librespot_playback::SAMPLE_RATE as usize)
+    .div_ceil(HOP_SIZE);
 
 /// Height (in terminal rows) reserved for the audio visualization bar chart.
 pub const VIS_HEIGHT: u16 = 8;
@@ -40,8 +46,10 @@ const DECAY_FACTOR: f32 = 0.985;
 /// Per-hop decay of the peak that bar heights are normalized against: 10% is left
 /// after 4.5 s, so a quiet passage draws lower bars instead of filling the chart.
 const DECAY_FACTOR_PEAK: f32 = 0.9985;
-/// The decay factors apply once per `HOP_SIZE` samples at this rate.
-const SAMPLE_RATE: f32 = 44_100.0;
+
+fn samples_duration(samples: usize) -> Duration {
+    Duration::from_secs_f32(samples as f32 / SAMPLE_RATE)
+}
 
 /// `per_hop` decay compounded over `elapsed`.
 fn decay(per_hop: f32, elapsed: Duration) -> f32 {
@@ -75,6 +83,8 @@ impl Default for VisBands {
 
 impl VisBands {
     fn push(&mut self, due: Instant, bands: &[f32; NUM_BANDS]) {
+        // Capping a burst of writes at the backend limit can overlap adjacent packets.
+        let due = self.pending.back().map_or(due, |(last, _)| due.max(*last));
         if self.pending.len() == MAX_PENDING_FRAMES {
             self.pending.pop_front();
         }
@@ -115,10 +125,10 @@ pub struct VisualizationSink {
     hann_window: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
     magnitudes: Vec<f32>,
-    sample_rate: f32,
     band_weights: Vec<Vec<(usize, f32)>>,
     new_bands: [f32; NUM_BANDS],
     smooth_scratch: [f32; NUM_BANDS],
+    packet_bands: Vec<(Instant, [f32; NUM_BANDS])>,
     /// Estimated time at which all audio written so far has played.
     queued_until: Instant,
     /// Output latency the backend cannot report, e.g. Bluetooth.
@@ -129,9 +139,15 @@ impl VisualizationSink {
     pub fn new(
         inner: Box<dyn Sink>,
         bands: Arc<Mutex<VisBands>>,
-        sample_rate: f32,
         output_latency: Duration,
     ) -> Self {
+        if output_latency > MAX_OUTPUT_LATENCY {
+            tracing::warn!(
+                "audio_visualization_delay_ms={} exceeds the limit; using {} ms",
+                output_latency.as_millis(),
+                MAX_OUTPUT_LATENCY.as_millis()
+            );
+        }
         let fft = FftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
         let hann_window = (0..FFT_SIZE)
             .map(|i| {
@@ -146,17 +162,13 @@ impl VisualizationSink {
             hann_window,
             fft_buf: vec![Complex::new(0.0, 0.0); FFT_SIZE],
             magnitudes: vec![0.0; FFT_SIZE / 2],
-            sample_rate,
-            band_weights: band_weights(sample_rate / FFT_SIZE as f32, FFT_SIZE / 2),
+            band_weights: band_weights(SAMPLE_RATE / FFT_SIZE as f32, FFT_SIZE / 2),
             new_bands: [0.0; NUM_BANDS],
             smooth_scratch: [0.0; NUM_BANDS],
+            packet_bands: Vec::new(),
             queued_until: Instant::now(),
-            output_latency,
+            output_latency: output_latency.min(MAX_OUTPUT_LATENCY),
         }
-    }
-
-    fn samples_duration(&self, samples: usize) -> Duration {
-        Duration::from_secs_f32(samples as f32 / self.sample_rate)
     }
 }
 
@@ -167,11 +179,11 @@ impl Sink for VisualizationSink {
 
     fn stop(&mut self) -> SinkResult<()> {
         // rodio plays out its queue before it stops, so the bars stay until then.
-        self.inner.stop()?;
+        let result = self.inner.stop();
         *self.bands.lock() = VisBands::default();
         self.sample_buf.clear();
         self.queued_until = Instant::now();
-        Ok(())
+        result
     }
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
@@ -182,8 +194,10 @@ impl Sink for VisualizationSink {
                 .extend(frames.iter().map(|&[l, r]| f64::midpoint(l, r) as f32));
             // The backend plays what it is given in real time, so this packet
             // starts when the queued audio ends, or now if the queue ran dry.
-            self.queued_until =
-                self.queued_until.max(Instant::now()) + self.samples_duration(frames.len());
+            let now = Instant::now();
+            self.queued_until = (self.queued_until.max(now) + samples_duration(frames.len()))
+                .min(now + MAX_BACKEND_QUEUE);
+            let played_at = self.queued_until + self.output_latency;
 
             while self.sample_buf.len() >= FFT_SIZE {
                 for (dst, (&s, &w)) in self
@@ -202,14 +216,18 @@ impl Sink for VisualizationSink {
 
                 // A frame is shown when the center of its window plays.
                 let after_center = self.sample_buf.len() - FFT_SIZE / 2;
-                let played_at = self.queued_until + self.output_latency;
                 let due = played_at
-                    .checked_sub(self.samples_duration(after_center))
+                    .checked_sub(samples_duration(after_center))
                     .unwrap_or(played_at);
-                self.bands.lock().push(due, &self.new_bands);
+                self.packet_bands.push((due, self.new_bands));
 
                 self.sample_buf.drain(..HOP_SIZE);
             }
+            let mut bands = self.bands.lock();
+            for (due, values) in &self.packet_bands {
+                bands.push(*due, values);
+            }
+            self.packet_bands.clear();
         }
 
         self.inner.write(packet, converter)
@@ -235,7 +253,7 @@ fn band_weights(bin_hz: f32, num_bins: usize) -> Vec<Vec<(usize, f32)>> {
                 (start..end).map(|bin| (bin, weight)).collect()
             } else {
                 let bin = (center as usize).min(num_bins - 2);
-                let frac = center - bin as f32;
+                let frac = (center - bin as f32).clamp(0.0, 1.0);
                 vec![(bin, tilt * (1.0 - frac)), (bin + 1, tilt * frac)]
             }
         })
@@ -413,12 +431,79 @@ mod tests {
     }
 
     #[test]
+    fn maximum_delay_keeps_the_first_frame_until_playback() {
+        let mut vis = VisBands::default();
+        let delay = MAX_OUTPUT_LATENCY + MAX_BACKEND_QUEUE;
+        let first = vis.updated_at + delay;
+        vis.push(first, &[1.0; NUM_BANDS]);
+        for hop in 1.. {
+            let elapsed = samples_duration(hop * HOP_SIZE);
+            if elapsed > delay {
+                break;
+            }
+            vis.push(first + elapsed, &[0.0; NUM_BANDS]);
+        }
+        vis.advance(first);
+        assert_eq!(vis.values, [1.0; NUM_BANDS]);
+    }
+
+    #[test]
+    fn excessive_delay_and_clock_drift_are_bounded_separately() {
+        let bands = Arc::new(Mutex::new(VisBands::default()));
+        let mut sink = VisualizationSink::new(
+            Box::new(NullSink),
+            Arc::clone(&bands),
+            Duration::from_millis(u64::MAX),
+        );
+        let start = Instant::now();
+        sink.queued_until = start + Duration::from_secs(60);
+        let packet = AudioPacket::Samples(vec![0.5; FFT_SIZE * 2]);
+        sink.write(packet, &mut Converter::new(None)).unwrap();
+
+        let end = Instant::now();
+        let center_offset = samples_duration(FFT_SIZE / 2);
+        let due = bands.lock().pending.front().unwrap().0;
+        assert!(sink.queued_until <= end + Duration::from_secs(1));
+        assert!(due >= start + Duration::from_secs(6) - center_offset);
+        assert!(due <= end + Duration::from_secs(6) - center_offset);
+    }
+
+    #[test]
+    fn failed_stop_still_clears_visualization() {
+        struct FailingStop;
+
+        impl Sink for FailingStop {
+            fn stop(&mut self) -> SinkResult<()> {
+                Err(librespot_playback::audio_backend::SinkError::StateChange(
+                    "stop failed".into(),
+                ))
+            }
+
+            fn write(&mut self, _: AudioPacket, _: &mut Converter) -> SinkResult<()> {
+                Ok(())
+            }
+        }
+
+        let bands = Arc::new(Mutex::new(VisBands::default()));
+        bands.lock().is_active = true;
+        let mut sink =
+            VisualizationSink::new(Box::new(FailingStop), Arc::clone(&bands), Duration::ZERO);
+        let packet = AudioPacket::Samples(vec![0.5; FFT_SIZE * 2]);
+        sink.write(packet, &mut Converter::new(None)).unwrap();
+        assert!(sink.stop().is_err());
+        assert!(sink.sample_buf.is_empty());
+        assert!(sink.queued_until <= Instant::now());
+        let vis = bands.lock();
+        assert!(!vis.is_active);
+        assert!(vis.pending.is_empty());
+    }
+
+    #[test]
     fn frames_are_due_when_their_audio_plays() {
         let bands = Arc::new(Mutex::new(VisBands::default()));
         let latency = Duration::from_millis(200);
-        let mut sink =
-            VisualizationSink::new(Box::new(NullSink), Arc::clone(&bands), SAMPLE_RATE, latency);
-        let window = sink.samples_duration(FFT_SIZE);
+        let mut sink = VisualizationSink::new(Box::new(NullSink), Arc::clone(&bands), latency);
+        let window = samples_duration(FFT_SIZE);
         let mut converter = Converter::new(None);
         let start = Instant::now();
         // Two packets of one window each. The second queues behind the first.

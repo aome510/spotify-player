@@ -208,8 +208,6 @@ pub async fn new_connection(
     );
 
     let player = {
-        // Clone the Option<Arc<...>> so the factory closure can move it.
-        // vis_bands is Some iff enable_audio_visualization is true.
         let vis_bands = state.vis_bands.as_ref().map(Arc::clone);
         let vis_delay =
             std::time::Duration::from_millis(configs.app_config.audio_visualization_delay_ms);
@@ -223,9 +221,6 @@ pub async fn new_connection(
                     Box::new(crate::ui::streaming::VisualizationSink::new(
                         real,
                         Arc::clone(bands),
-                        // librespot defaults to 44100 Hz; adjust here if
-                        // PlayerConfig::sample_rate is changed in the future.
-                        44_100.0,
                         vis_delay,
                     ))
                 } else {
