@@ -10,13 +10,35 @@
 
 ## Implementation workflow
 
-Keep straightforward changes lightweight. For substantial changes:
+Keep routine edits lightweight. Use the full workflow for architectural changes, cross-module behavior, concurrency, lifecycle changes, or other work with significant regression risk.
 
-1. **Understand the behavior.** Trace the affected paths, identify what must change and what must stay the same, and decide how to verify both. Clarify trade-offs that would change scope or user-visible behavior.
-2. **Plan and implement.** Outline the smallest coherent change. Check it against the architecture below, then implement it with focused tests. Leave unrelated cleanup out.
-3. **Review for regressions.** Trace a concrete failure scenario through the changed code. For async work, check what happens on failure, cancellation, or reconnect. Can a late result or an old connection affect its replacement?
-4. **Fix and recheck.** Address in-scope blockers, rerun affected checks, and review the fixes. Stop when no blockers remain; don't expand the change to resolve optional follow-ups.
-5. **Simplify and verify.** Remove unnecessary state, branches, and test scaffolding. Recheck behavior after cleanup and run the applicable checks below. Report what passed, what failed, and what still needs manual verification.
+- Trace the affected paths. Identify what must change, what must stay the same, and how to verify both.
+- Clarify unresolved decisions that affect scope or user-visible behavior.
+- Plan the smallest coherent change, check it against the [architecture](#architecture), and implement it with focused tests.
+
+### Automatic review and refinement
+
+Review and refine the implementation without waiting for a separate request.
+
+```mermaid
+flowchart TD
+    Implement --> Review
+    Review --> Blockers{Blocking findings?}
+    Blockers -->|Yes| Resolve{Can make progress?}
+    Resolve -->|Yes| Fix[Fix and verify] --> Review
+    Resolve -->|No| Stop[Report unresolved blocker]
+    Blockers -->|No| Cleanup[Simplify and clean up]
+    Cleanup --> Final[Final review and verification]
+    Final --> Recheck{Blocking findings?}
+    Recheck -->|Yes| Resolve
+    Recheck -->|No| Done[Ready for handoff]
+```
+
+- **Review:** Check behavior, architectural invariants, and test coverage. Consider an independent review for high-risk changes.
+- **Async work:** Trace failure, cancellation, and reconnect paths. Verify that late results and retired connections cannot modify replacement state.
+- **Fix and verify:** Fix in-scope blockers, rerun affected checks, and review the fixes. If attempts stop producing new evidence or progress, report the blocker and the decision or verification needed to proceed.
+- **Simplify and clean up:** Remove unnecessary abstractions, state, dependencies, duplication, and redundant tests. Preserve useful rationale and behavioral coverage. Leave simple code and unrelated work alone.
+- **Final review:** Recheck the complete change after cleanup and run the [applicable checks](#running-checks). Return to the fix step if new blockers emerge.
 
 ### Review criteria
 
@@ -25,37 +47,14 @@ Keep straightforward changes lightweight. For substantial changes:
 
 ## Architecture
 
-### Key modules in `spotify_player/src/`
+### Responsibilities in `spotify_player/src/`
 
-| Module                        | Responsibility                                                              |
-| ----------------------------- | --------------------------------------------------------------------------- |
-| `main.rs`                     | Entry point; wires threads/tasks; CLI arg parsing; logging init             |
-| `state/`                      | Shared app state (`Arc<State>`): UI, player data, library caches, queue     |
-| `state/model.rs`              | Domain types and `PlaybackMetadata` snapshots for commands and rendering    |
-| `state/player.rs`             | `PlayerState`: one playback state, progress, mute restoration, devices, queue |
-| `state/data.rs`               | `AppData`: user library, TTL memory caches, file-cache persistence          |
-| `state/ui/`                   | `UIState`: page history stack, popup state, key buffer, count prefix        |
-| `client/request.rs`           | `ClientRequest` / `PlayerRequest`: intent, including relative seek and volume |
-| `client/dispatcher.rs`        | `RequestDispatcher`: player FIFO, refresh timers, task ownership, publication |
-| `client/mod.rs`               | `AppClient`: API calls, playback initialization, command execution, recovery |
-| `client/response.rs`          | `ClientResponse`: typed snapshots, local updates, and invalidations          |
-| `client/handlers.rs`          | Session restart/reconnect, page changes, queue and playback refresh triggers |
-| `client/spotify.rs`           | Session replacement and primary/fallback API routing                        |
-| `client/middleware.rs`        | ncspot `Retry-After` cooldown and bounded GET retries                        |
-| `config/mod.rs`               | `Configs` loaded once into a `OnceLock`; read via `config::get_config()`    |
-| `config/keymap.rs`            | Default keybindings and key sequence lookup                                 |
-| `config/theme.rs`             | Theme definitions and style resolution                                      |
-| `command.rs`                  | `Command` enum (all TUI commands), `Action` / `CommandOrAction`             |
-| `key.rs`                      | `Key` / `KeySequence` types; vim-style key parsing (`C-x`, `M-x`)           |
-| `event/mod.rs`                | crossterm input loop; routes events to page or popup handler                |
-| `event/{page,popup}.rs`       | Key event dispatch per page / popup overlay                                 |
-| `ui/mod.rs`                   | ratatui render loop; main layout dispatch                                   |
-| `ui/{page,playback,popup}.rs` | Render functions for pages, playback bar, popups                            |
-| `ui/streaming.rs`             | FFT audio visualizer: `VisualizationSink`, `VisBands`, bar chart            |
-| `streaming.rs`                | librespot connection + audio backend setup (feature-gated)                  |
-| `cli/`                        | Loopback UDP client/server and standalone CLI execution                     |
-| `auth.rs`                     | OAuth scopes and librespot credential/session building                      |
-| `media_control.rs`            | OS media key integration via `souvlaki` (feature-gated)                     |
+- `client/dispatcher.rs` coordinates requests, timers, and result publication. `client/mod.rs` executes API calls and playback recovery.
+- `client/handlers.rs` watches for reconnects and refreshes. `client/spotify.rs` replaces sessions and routes API calls.
+- `state/` holds shared playback, library caches, and UI state. `event/` handles input; `ui/` renders the TUI.
+- `streaming.rs` sets up local playback. Each connection owns its visualization state in `ui/streaming.rs`. `media_control.rs` handles OS media controls.
+- `cli/` supports both standalone execution and loopback UDP requests to a running instance.
+- `config/` loads settings once; read them via `config::get_config()`. `command.rs`, `key.rs`, and `config/keymap.rs` define commands and bindings.
 
 ### Request flow
 
@@ -124,11 +123,13 @@ The dispatcher deduplicates a whole context load by URI, including all pages. Op
 - Cover distinct, observable behavior owned by this application. For a bug fix, show that the regression test fails before the fix and passes afterward when practical.
 - Extend an existing scenario when it covers the same behavior. Preserve distinct race, recovery, and lifecycle cases. Avoid tests for trivial accessors, debug formatting, or dependency internals.
 - Prefer deterministic checks: use `wiremock` for Spotify responses, paused Tokio time for async timers, and Ratatui's `TestBackend` for terminal rendering.
-- For performance claims, compare the same workload before and after. Distinguish simulated results from live Spotify, audio backend, or platform testing.
+- For performance claims, compare the same workload before and after.
 
 ### Running checks
 
-Run targeted tests while iterating. Before committing Rust changes, run the Rust checks from [CI](.github/workflows/ci.yml):
+Run targeted tests while iterating. For documentation-only changes, run `typos` on the edited files and skip Rust checks.
+
+Before committing Rust changes, run the Rust checks from [CI](.github/workflows/ci.yml):
 
 ```sh
 cargo fmt --all -- --check
@@ -139,31 +140,20 @@ cargo clippy --no-default-features -- -D warnings   # core paths, no features
 
 - CI's feature set differs from the [Cargo defaults](spotify_player/Cargo.toml) (`rodio-backend`, `media-control`, `rustls-tls`). Gate feature-specific code with `#[cfg(feature = "...")]` and check affected paths with the feature enabled and disabled.
 - For `streaming` or `daemon` changes, also run Clippy with `daemon` added to the CI feature list. Both `daemon` and audio backends enable `streaming`.
-- For documentation-only changes, run `typos` on the edited files; skip Rust checks.
+
+### Reporting results
+
+Report what passed, failed, or remains unverified. Distinguish code inspection and simulated tests from live Spotify, audio backend, or platform checks. A passing build alone does not verify the requested behavior.
 
 ## Conventions
 
-### Error handling
+### Error handling and logging
 
 - Return `anyhow::Result<T>` from fallible functions.
 - Add context with `.context("...")` / `.with_context(|| ...)`; early-exit with `anyhow::bail!("...")`.
 - Format error chains with `{err:#}` (alternate Display), never `{err}`.
-- At async task boundaries, log and continue — never let one failure crash a long-running task:
-  ```rust
-  if let Err(err) = do_something().await {
-      tracing::error!("Failed to ...: {err:#}");
-  }
-  ```
-
-### Logging
-
-Use `tracing` exclusively — never `println!`, `eprintln!`, or the `log` crate.
-
-```rust
-tracing::info!("...");
-tracing::error!("...: {err:#}");
-tracing::debug!("{value:?}");
-```
+- At async task boundaries, log failures and keep long-running tasks alive.
+- Use `tracing` for application logs. Reserve stdout and stderr for intentional user-facing output, such as CLI results and errors.
 
 ### Comments and doc comments
 
@@ -172,33 +162,21 @@ tracing::debug!("{value:?}");
 
 ## Keeping docs up to date
 
-Update the relevant user-facing references when behavior changes:
-
-- **Features and behavior** — update affected descriptions, tables, and examples in `README.md`.
-- **Configuration** — document fields and defaults in `docs/config.md` and update `examples/app.toml` where applicable.
-- **New feature flag** — add it to the feature-flags table in `README.md`.
-- **New CLI subcommand** — document it under the CLI section of `README.md`.
-
-Keep this `AGENTS.md` in sync when project structure, architecture, or conventions change significantly.
-
-### Adding a new `Command`
-
-1. Add the variant to `Command` in `command.rs` and update `Command::desc()`.
-2. Add a default keybinding in `config/keymap.rs`.
-3. Update the command table in `README.md`.
+- **User-visible changes:** Update affected descriptions, examples, and [CLI commands](README.md#cli-commands) in the README.
+- **Configuration:** Document fields and defaults in [docs/config.md](docs/config.md) and update [examples/app.toml](examples/app.toml) where applicable.
+- **Feature flags:** Update the relevant [feature documentation](README.md#features) and `print_features()` in `cli/handlers.rs` where applicable.
+- **New TUI commands:** Add the `Command` variant and `Command::desc()` entry in `command.rs`, a default binding in `config/keymap.rs`, and a row in the [command table](README.md#commands).
+- **Architecture and conventions:** Update this file when responsibilities or invariants change.
 
 ## Working with pull requests
 
-- Confirm the target worktree and branch before editing. Keep reviews read-only and local drafts uncommitted unless asked otherwise.
+- Confirm the target worktree and branch before editing. Keep review-only requests read-only and local drafts uncommitted unless asked otherwise.
 - When asked to update a PR, check that its title and description still match the final diff against its actual base (`git diff origin/master...HEAD` for `master`).
 - Report remote CI status separately from local checks. Don't wait for CI unless requested.
 
 ### Writing PR descriptions
 
-Keep the description clear and concise:
-
-- **Summary** — 2-4 sentences: what problem the change solves and the approach. State the _why_ (the prior behaviour / bug) before the _what_.
-- **Changes** — a bullet per logical change, each tagged with the affected module/file. Lead with the user-facing or architectural change, not mechanical edits.
-- Prefer plain prose over filler; omit empty sections. Add a short **Notes** section only for non-obvious trade-offs or follow-ups.
-
-Output the description as raw markdown in a fenced code block so it can be copied and pasted directly into the PR.
+- **Summary:** In 2-4 sentences, explain the problem before describing the approach.
+- **Changes:** Use one bullet per logical change, naming the affected module or file. Lead with user-facing or architectural changes.
+- **Notes:** Include only non-obvious trade-offs or follow-ups. Omit empty sections.
+- For copyable drafts in chat, wrap the Markdown in a code fence. Publish the PR body without the outer fence.
