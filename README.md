@@ -310,6 +310,8 @@ Set `enable_audio_visualization` to `true` in your config to enable this feature
 
 The player estimates how much audio is queued for playback. If the bars still run ahead of the sound, for example with Bluetooth headphones, set `audio_visualization_delay_ms` to the extra delay in milliseconds (default `0`, maximum `5000`). This delays only the bars, not the audio.
 
+If the audio backend resamples the stream (for example, from 44.1 to 48 kHz), the bars may gradually drift out of sync during continuous playback. A fixed delay compensates for constant latency, not drift.
+
 ![Audio Visualization](https://github.com/user-attachments/assets/8c21c1b0-5276-4a9e-b719-e0c2bd555537)
 
 ### Media Control

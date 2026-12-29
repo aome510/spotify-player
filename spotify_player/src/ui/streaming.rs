@@ -114,8 +114,8 @@ impl VisBands {
 /// An audio sink wrapper that computes frequency bands from the decoded audio
 /// and forwards every packet unchanged to the real backend.
 ///
-/// The backend queues audio before playing it (rodio holds 0.05 to 0.2 s), so
-/// each frame carries the time its audio plays and the UI shows it from then on.
+/// Frame times estimate when queued audio will play. The sink cannot observe
+/// the output clock, so resampling can cause drift during continuous playback.
 pub struct VisualizationSink {
     inner: Box<dyn Sink>,
     /// Mono samples not yet consumed by a hop. The last one plays at `queued_until`.
@@ -124,6 +124,7 @@ pub struct VisualizationSink {
     fft: Arc<dyn rustfft::Fft<f32>>,
     hann_window: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
     magnitudes: Vec<f32>,
     band_weights: Vec<Vec<(usize, f32)>>,
     new_bands: [f32; NUM_BANDS],
@@ -148,7 +149,9 @@ impl VisualizationSink {
                 MAX_OUTPUT_LATENCY.as_millis()
             );
         }
+        // Reuse the window and FFT workspace to avoid trig and scratch allocation per hop.
         let fft = FftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
+        let fft_scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
         let hann_window = (0..FFT_SIZE)
             .map(|i| {
                 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos())
@@ -161,6 +164,7 @@ impl VisualizationSink {
             fft,
             hann_window,
             fft_buf: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            fft_scratch,
             magnitudes: vec![0.0; FFT_SIZE / 2],
             band_weights: band_weights(SAMPLE_RATE / FFT_SIZE as f32, FFT_SIZE / 2),
             new_bands: [0.0; NUM_BANDS],
@@ -188,13 +192,19 @@ impl Sink for VisualizationSink {
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
         if let AudioPacket::Samples(ref samples) = packet {
+            let now = Instant::now();
+            // Tolerate scheduling jitter, but never span a whole missing window.
+            // Already scheduled frames may still be playing on a delayed output.
+            if now.saturating_duration_since(self.queued_until) >= samples_duration(FFT_SIZE) {
+                self.sample_buf.clear();
+            }
+
             // Samples are interleaved stereo. Mix them down to mono.
             let (frames, _) = samples.as_chunks::<2>();
             self.sample_buf
                 .extend(frames.iter().map(|&[l, r]| f64::midpoint(l, r) as f32));
             // The backend plays what it is given in real time, so this packet
             // starts when the queued audio ends, or now if the queue ran dry.
-            let now = Instant::now();
             self.queued_until = (self.queued_until.max(now) + samples_duration(frames.len()))
                 .min(now + MAX_BACKEND_QUEUE);
             let played_at = self.queued_until + self.output_latency;
@@ -207,14 +217,16 @@ impl Sink for VisualizationSink {
                 {
                     *dst = Complex::new(s * w, 0.0);
                 }
-                self.fft.process(&mut self.fft_buf);
+                self.fft
+                    .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
                 for (mag, c) in self.magnitudes.iter_mut().zip(&self.fft_buf) {
                     *mag = c.norm();
                 }
                 fill_bands(&self.magnitudes, &self.band_weights, &mut self.new_bands);
                 smooth_bands(&mut self.new_bands, &mut self.smooth_scratch);
 
-                // A frame is shown when the center of its window plays.
+                // The Hann window weights the center most heavily. Timing the frame
+                // at its end instead would put the bars half a window behind the audio.
                 let after_center = self.sample_buf.len() - FFT_SIZE / 2;
                 let due = played_at
                     .checked_sub(samples_duration(after_center))
@@ -223,6 +235,8 @@ impl Sink for VisualizationSink {
 
                 self.sample_buf.drain(..HOP_SIZE);
             }
+            // Each hop keeps its timestamp, so we can lock the shared bands once
+            // per packet and leave them available to the UI during the FFTs.
             let mut bands = self.bands.lock();
             for (due, values) in &self.packet_bands {
                 bands.push(*due, values);
@@ -329,11 +343,13 @@ pub fn render_audio_visualization(
     }
     let now = Instant::now();
     guard.advance(now);
-    // Decay since the last played frame, so the bars keep falling between frames.
+    // Decay the peak more slowly than the bands so normalization doesn't
+    // cancel the fade between frames.
     let elapsed = now.saturating_duration_since(guard.updated_at);
     let display_decay = decay(DECAY_FACTOR, elapsed);
     let peak_norm = (guard.peak_envelope * decay(DECAY_FACTOR_PEAK, elapsed)).max(1e-6);
     let values = guard.values;
+    // Let the audio thread publish the next packet while we build the chart.
     drop(guard);
     let vis_colors = theme.visualization();
     // ratatui draws bars in eighths of a row (▁▂▃▄▅▆▇█).
@@ -466,6 +482,34 @@ mod tests {
         assert!(sink.queued_until <= end + Duration::from_secs(1));
         assert!(due >= start + Duration::from_secs(6) - center_offset);
         assert!(due <= end + Duration::from_secs(6) - center_offset);
+    }
+
+    #[test]
+    fn underrun_discards_fft_overlap_but_preserves_delayed_frames() {
+        let bands = Arc::new(Mutex::new(VisBands::default()));
+        let mut sink = VisualizationSink::new(
+            Box::new(NullSink),
+            Arc::clone(&bands),
+            Duration::from_secs(1),
+        );
+        let mut converter = Converter::new(None);
+        let tone = (0..FFT_SIZE)
+            .flat_map(|i| [(std::f64::consts::TAU * i as f64 / 64.0).sin(); 2])
+            .collect();
+        sink.write(AudioPacket::Samples(tone), &mut converter)
+            .unwrap();
+        let first = bands.lock().pending[0];
+        assert!(first.1.iter().any(|&v| v > 0.0));
+
+        // The backend ran dry, but the previous frame is still due on the delayed output.
+        sink.queued_until = Instant::now() - Duration::from_millis(200);
+        let silence = AudioPacket::Samples(vec![0.0; FFT_SIZE * 2]);
+        sink.write(silence, &mut converter).unwrap();
+
+        let vis = bands.lock();
+        assert_eq!(vis.pending.len(), 2);
+        assert_eq!(vis.pending[0], first);
+        assert_eq!(vis.pending[1].1, [0.0; NUM_BANDS]);
     }
 
     #[test]
