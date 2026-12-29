@@ -16,6 +16,8 @@ pub use queue::*;
 pub use ui::*;
 
 use crate::config;
+#[cfg(feature = "streaming")]
+use crate::ui::streaming::SharedVisBands;
 
 pub use parking_lot::{Mutex, RwLock};
 
@@ -35,10 +37,9 @@ pub struct State {
     #[cfg(feature = "streaming")]
     pub restart_integrated_client: tokio::sync::Notify,
 
-    /// Shared FFT frequency-band data written by the audio sink and read by the UI.
-    /// Absent when visualization is disabled or there is no UI to render it.
+    /// The current connection's visualization, if enabled.
     #[cfg(feature = "streaming")]
-    pub vis_bands: Option<Arc<Mutex<crate::ui::streaming::VisBands>>>,
+    pub vis_bands: Mutex<Option<SharedVisBands>>,
 
     pub logs: Arc<Mutex<VecDeque<String>>>,
 }
@@ -64,13 +65,7 @@ impl State {
             #[cfg(feature = "streaming")]
             restart_integrated_client: tokio::sync::Notify::new(),
             #[cfg(feature = "streaming")]
-            vis_bands: if !is_daemon && configs.app_config.enable_audio_visualization {
-                Some(Arc::new(Mutex::new(
-                    crate::ui::streaming::VisBands::default(),
-                )))
-            } else {
-                None
-            },
+            vis_bands: Mutex::new(None),
 
             logs: log_buffer,
         }
@@ -94,12 +89,16 @@ impl State {
         self.is_streaming_enabled() && config::get_config().app_config.custom_queue
     }
 
-    /// Returns `true` when the local librespot player is actively streaming
-    /// audio (i.e. a `Playing` event has been received and no `Paused` / `stop`
-    /// has occurred since).  Used by the UI to decide whether to allocate and
-    /// render the audio-visualization area.
+    /// A replacement connection needs its own bands while the old sink drains.
+    #[cfg(feature = "streaming")]
+    pub fn new_vis_bands(&self, app: &config::AppConfig) -> Option<SharedVisBands> {
+        (!self.is_daemon && app.enable_audio_visualization).then(SharedVisBands::default)
+    }
+
+    /// Whether the UI should reserve space for the current connection's chart.
     #[cfg(feature = "streaming")]
     pub fn is_local_streaming_active(&self) -> bool {
-        self.vis_bands.as_ref().is_some_and(|b| b.lock().is_active)
+        let bands = self.vis_bands.lock().clone();
+        bands.is_some_and(|b| b.lock().is_active)
     }
 }

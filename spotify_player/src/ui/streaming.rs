@@ -56,7 +56,10 @@ fn decay(per_hop: f32, elapsed: Duration) -> f32 {
     per_hop.powf(elapsed.as_secs_f32() * SAMPLE_RATE / HOP_SIZE as f32)
 }
 
-/// Frequency bands shared between the audio sink, which writes them, and the UI.
+/// Shared by one connection's sink and event handler, and by the UI while current.
+pub type SharedVisBands = Arc<Mutex<VisBands>>;
+
+/// Frequency bands for one streaming connection.
 pub struct VisBands {
     values: [f32; NUM_BANDS],
     /// Playback time of the last frame merged into `values`.
@@ -120,7 +123,7 @@ pub struct VisualizationSink {
     inner: Box<dyn Sink>,
     /// Mono samples not yet consumed by a hop. The last one plays at `queued_until`.
     sample_buf: VecDeque<f32>,
-    bands: Arc<Mutex<VisBands>>,
+    bands: SharedVisBands,
     fft: Arc<dyn rustfft::Fft<f32>>,
     hann_window: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
@@ -137,11 +140,7 @@ pub struct VisualizationSink {
 }
 
 impl VisualizationSink {
-    pub fn new(
-        inner: Box<dyn Sink>,
-        bands: Arc<Mutex<VisBands>>,
-        output_latency: Duration,
-    ) -> Self {
+    pub fn new(inner: Box<dyn Sink>, bands: SharedVisBands, output_latency: Duration) -> Self {
         if output_latency > MAX_OUTPUT_LATENCY {
             tracing::warn!(
                 "audio_visualization_delay_ms={} exceeds the limit; using {} ms",
@@ -334,7 +333,7 @@ pub fn render_audio_visualization(
     theme: &config::Theme,
     rect: Rect,
 ) {
-    let Some(vis_lock) = state.vis_bands.as_ref() else {
+    let Some(vis_lock) = state.vis_bands.lock().clone() else {
         return;
     };
     let mut guard = vis_lock.lock();
@@ -510,6 +509,44 @@ mod tests {
         assert_eq!(vis.pending.len(), 2);
         assert_eq!(vis.pending[0], first);
         assert_eq!(vis.pending[1].1, [0.0; NUM_BANDS]);
+    }
+
+    #[test]
+    fn retired_sink_cannot_clear_replacement_frames() {
+        config::init_test_config();
+        let state = crate::state::State::new(false, Arc::default());
+        let app = config::AppConfig {
+            enable_audio_visualization: true,
+            ..config::AppConfig::default()
+        };
+        let mut converter = Converter::new(None);
+        let packet = || AudioPacket::Samples(vec![0.5; FFT_SIZE * 2]);
+        let connect = || {
+            let bands = state.new_vis_bands(&app).unwrap();
+            let mut sink = VisualizationSink::new(
+                Box::new(NullSink),
+                Arc::clone(&bands),
+                Duration::from_millis(150),
+            );
+            sink.start().unwrap();
+            bands.lock().is_active = true;
+            *state.vis_bands.lock() = Some(bands);
+            sink
+        };
+
+        let mut old = connect();
+        let mut current = connect();
+        current.write(packet(), &mut converter).unwrap();
+        let visible = state.vis_bands.lock().clone().unwrap();
+        // Shutdown is asynchronous; a final write and stop can both arrive late.
+        old.write(packet(), &mut converter).unwrap();
+        assert_eq!(visible.lock().pending.len(), 1);
+        old.stop().unwrap();
+
+        assert!(state.is_local_streaming_active());
+        assert_eq!(visible.lock().pending.len(), 1);
+        current.stop().unwrap();
+        assert!(!state.is_local_streaming_active());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::{client::AppClient, config, state::SharedState};
+use crate::{client::AppClient, config, state::SharedState, ui::streaming::SharedVisBands};
 use anyhow::Context;
 use librespot_connect::{ConnectConfig, Spirc};
 use librespot_core::authentication::Credentials;
@@ -162,7 +162,7 @@ pub async fn new_connection(
     state: SharedState,
     session: Session,
     creds: Credentials,
-) -> anyhow::Result<Spirc> {
+) -> anyhow::Result<(Spirc, Option<SharedVisBands>)> {
     let configs = config::get_config();
     let device = &configs.app_config.device;
 
@@ -207,8 +207,9 @@ pub async fn new_connection(
         session.device_id()
     );
 
+    let vis_bands = state.new_vis_bands(&configs.app_config);
     let player = {
-        let vis_bands = state.vis_bands.as_ref().map(Arc::clone);
+        let vis_bands = vis_bands.clone();
         let vis_delay =
             std::time::Duration::from_millis(configs.app_config.audio_visualization_delay_ms);
         player::Player::new(
@@ -217,11 +218,9 @@ pub async fn new_connection(
             mixer.get_soft_volume(),
             move || -> Box<dyn Sink> {
                 let real = backend(None, AudioFormat::default());
-                if let Some(ref bands) = vis_bands {
+                if let Some(bands) = vis_bands {
                     Box::new(crate::ui::streaming::VisualizationSink::new(
-                        real,
-                        Arc::clone(bands),
-                        vis_delay,
+                        real, bands, vis_delay,
                     ))
                 } else {
                     real
@@ -237,6 +236,7 @@ pub async fn new_connection(
         configs.app_config.pause_on_startup && IS_FIRST_CONNECTION.swap(false, Ordering::SeqCst);
 
     let player_event_task = tokio::task::spawn({
+        let vis_bands = vis_bands.clone();
         let mut channel = player.get_player_event_channel();
         async move {
             let mut pause_armed = pause_on_startup;
@@ -278,12 +278,12 @@ pub async fn new_connection(
                         tracing::info!("Got a new player event: {event:?}");
                         match event {
                             PlayerEvent::Playing { .. } => {
-                                if let Some(ref bands) = state.vis_bands {
+                                if let Some(ref bands) = vis_bands {
                                     bands.lock().is_active = true;
                                 }
                             }
                             PlayerEvent::Paused { .. } => {
-                                if let Some(ref bands) = state.vis_bands {
+                                if let Some(ref bands) = vis_bands {
                                     bands.lock().is_active = false;
                                 }
                             }
@@ -321,5 +321,5 @@ pub async fn new_connection(
 
     tracing::info!("New streaming connection has been established!");
 
-    Ok(spirc)
+    Ok((spirc, vis_bands))
 }
