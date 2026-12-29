@@ -569,18 +569,12 @@ mod tests {
 
     async fn playlist_server(loads: u64) -> MockServer {
         let server = MockServer::start().await;
-        let playlist = playlist_response();
-        for (url, body) in [
-            ("/v1/playlists/mix", &playlist),
-            ("/v1/playlists/mix/items", &playlist["items"]),
-        ] {
-            Mock::given(method("GET"))
-                .and(path(url))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(loads)
-                .mount(&server)
-                .await;
-        }
+        Mock::given(method("GET"))
+            .and(path("/v1/playlists/mix"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(playlist_response()))
+            .expect(loads)
+            .mount(&server)
+            .await;
         server
     }
 
@@ -1139,6 +1133,7 @@ mod tests {
         let mut track = serde_json::to_value(local_playback()).unwrap()["item"].clone();
         track["id"] = "liked".into();
         page["items"] = serde_json::json!([{"track": track, "added_at": "2025-01-01T00:00:00Z"}]);
+        page["total"] = 1.into();
         let mut dispatcher = RequestDispatcher::new(&client, &state);
         let request = ClientRequest::GetContext(ContextId::Tracks(USER_LIKED_TRACKS_ID.clone()));
         let id = TrackId::from_id("liked").unwrap();

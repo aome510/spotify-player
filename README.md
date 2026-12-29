@@ -248,7 +248,9 @@ The ncspot client ID remains available as a fallback because it is registered in
 
 When a custom `client_id` is configured, `spotify-player` sends most Web API requests through that client first. If Spotify returns a `4xx` response, `spotify-player` retries the request once through ncspot, except for `404 Not Found` responses from `/me/player` and its subpaths. These can indicate an inactive device, so `spotify-player` handles them directly. Successful requests and failures outside the `4xx` range do not trigger fallback.
 
-The dispatcher coalesces duplicate context loads, playback refreshes, and queue refreshes. When Spotify rate-limits the ncspot client, new GET requests wait for the `Retry-After` period to expire. The client retries rate-limited GET requests up to twice by default. This policy never delays or retries writes and does not apply to the custom client. Configure the ncspot retry count with [`api_rate_limit_retries`](docs/config.md#general).
+The dispatcher coalesces duplicate context loads, playback refreshes, and queue refreshes. Playlist, album, and show loads reuse the first page returned with metadata. Playlist requests fetch up to 100 items per page. Artist album requests use 10 items per page with a custom client to accommodate Spotify's development-mode limits, or 50 when routed directly to ncspot.
+
+When Spotify rate-limits the ncspot client, new GET requests wait for the `Retry-After` period to expire. The client retries rate-limited GET requests up to twice by default. This policy never delays or retries writes and does not apply to the custom client. Configure the ncspot retry count with [`api_rate_limit_retries`](docs/config.md#general).
 
 ### Using a custom client ID
 

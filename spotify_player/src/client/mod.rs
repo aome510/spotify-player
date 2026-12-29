@@ -24,7 +24,7 @@ use librespot_core::SpotifyUri;
 #[cfg(feature = "streaming")]
 use parking_lot::Mutex;
 
-use rspotify::model::LibraryId;
+use rspotify::model::{LibraryId, Page};
 use rspotify::{http::Query, prelude::*};
 
 mod dispatcher;
@@ -858,10 +858,7 @@ impl AppClient {
     /// Get the saved (liked) tracks of the current user
     pub async fn current_user_saved_tracks(&self) -> Result<Vec<Track>> {
         let tracks = self
-            .all_paging_items::<rspotify::model::SavedTrack>(
-                "me/tracks",
-                0, // we don't know the total number of saved tracks beforehand
-            )
+            .all_paging_items::<rspotify::model::SavedTrack>("me/tracks", 50, None, None)
             .await?;
 
         Ok(tracks
@@ -892,12 +889,8 @@ impl AppClient {
     /// Get the top tracks of the current user
     pub async fn current_user_top_tracks(&self) -> Result<Vec<Track>> {
         let limit = config::get_config().app_config.top_tracks_limit;
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-
         let tracks = self
-            .all_paging_items::<rspotify::model::FullTrack>("me/top/tracks", limit)
+            .all_paging_items::<rspotify::model::FullTrack>("me/top/tracks", 50, None, Some(limit))
             .await?;
 
         Ok(tracks
@@ -909,10 +902,7 @@ impl AppClient {
     /// Get all playlists of the current user
     pub async fn current_user_playlists(&self) -> Result<Vec<Playlist>> {
         let playlists = self
-            .all_paging_items::<rspotify::model::SimplifiedPlaylist>(
-                "me/playlists",
-                0, // we don't know the total number of playlists beforehand
-            )
+            .all_paging_items::<rspotify::model::SimplifiedPlaylist>("me/playlists", 50, None, None)
             .await?;
 
         Ok(playlists
@@ -951,10 +941,7 @@ impl AppClient {
     /// Get all saved albums of the current user
     pub async fn current_user_saved_albums(&self) -> Result<Vec<Album>> {
         let albums = self
-            .all_paging_items::<rspotify::model::SavedAlbum>(
-                "me/albums",
-                0, // we don't know the total number of saved albums beforehand
-            )
+            .all_paging_items::<rspotify::model::SavedAlbum>("me/albums", 50, None, None)
             .await?;
 
         // Converts `rspotify::model::SavedAlbum` into `state::Album`
@@ -964,9 +951,7 @@ impl AppClient {
     /// Get all saved shows of the current user
     pub async fn current_user_saved_shows(&self) -> Result<Vec<Show>> {
         let shows = self
-            .all_paging_items::<rspotify::model::Show>(
-                "me/shows", 0, // we don't know the total number of saved shows beforehand
-            )
+            .all_paging_items::<rspotify::model::Show>("me/shows", 50, None, None)
             .await?;
 
         Ok(shows.into_iter().map(|s| s.show.into()).collect())
@@ -974,14 +959,18 @@ impl AppClient {
 
     /// Get all albums of an artist
     pub async fn artist_albums(&self, artist_id: ArtistId<'_>) -> Result<Vec<Album>> {
+        let url = format!(
+            "artists/{}/albums?include_groups=album,single",
+            artist_id.id()
+        );
+        // Development-mode clients reject artist album pages larger than 10.
+        let page_size = if self.api_client.get_uses_ncspot(&url) {
+            50
+        } else {
+            10
+        };
         let albums = self
-            .all_paging_items::<rspotify::model::SimplifiedAlbum>(
-                &format!(
-                    "artists/{}/albums?include_groups=album,single",
-                    artist_id.id()
-                ),
-                0, // we don't know the total number of artist albums beforehand
-            )
+            .all_paging_items::<rspotify::model::SimplifiedAlbum>(&url, page_size, None, None)
             .await?
             .into_iter()
             .filter_map(Album::try_from_simplified_album)
@@ -1312,7 +1301,7 @@ impl AppClient {
         let playlist_uri = playlist_id.uri();
         tracing::info!("Get playlist context: {}", playlist_uri);
 
-        let playlist = self
+        let mut playlist = self
             .playlist(
                 playlist_id.clone(),
                 None,
@@ -1323,7 +1312,9 @@ impl AppClient {
         let tracks = self
             .all_paging_items(
                 &format!("playlists/{}/items", playlist_id.id()),
-                playlist.items.total as usize,
+                100,
+                Some(&mut playlist.items),
+                None,
             )
             .await?
             .into_iter()
@@ -1341,19 +1332,20 @@ impl AppClient {
         let album_uri = album_id.uri();
         tracing::info!("Get album context: {}", album_uri);
 
-        let album = self
+        let mut album = self
             .album(album_id.clone(), Some(rspotify::model::Market::FromToken))
             .await?;
 
-        let total_tracks = album.tracks.total as usize;
-
-        // converts `rspotify::model::FullAlbum` into `state::Album`
-        let album: Album = album.into();
-
-        // get the album's tracks
         let tracks = self
-            .all_paging_items(&format!("albums/{}/tracks", album_id.id()), total_tracks)
-            .await?
+            .all_paging_items(
+                &format!("albums/{}/tracks", album_id.id()),
+                50,
+                Some(&mut album.tracks),
+                None,
+            )
+            .await?;
+        let album: Album = album.into();
+        let tracks = tracks
             .into_iter()
             .filter_map(|t| {
                 // simplified track doesn't have album so
@@ -1419,13 +1411,17 @@ impl AppClient {
         let show_uri = show_id.uri();
         tracing::info!("Get show context: {}", show_uri);
 
-        let show = self.get_a_show(show_id.clone(), None).await?;
+        let mut show = self
+            .get_a_show(show_id.clone(), Some(rspotify::model::Market::FromToken))
+            .await?;
 
         // get the show's episodes
         let episodes = self
-            .all_paging_items::<rspotify::model::SimplifiedEpisode>(
+            .all_paging_items(
                 &format!("shows/{}/episodes", show_id.id()),
-                show.episodes.total as usize,
+                50,
+                Some(&mut show.episodes),
+                None,
             )
             .await?
             .into_iter()
@@ -1447,62 +1443,76 @@ impl AppClient {
         Ok(serde_json::from_str(&text)?)
     }
 
-    async fn all_paging_items<T>(&self, base_url: &str, mut count: usize) -> Result<Vec<T>>
+    /// Collect offset pages in order, draining an embedded first page when available.
+    async fn all_paging_items<T>(
+        &self,
+        base_url: &str,
+        mut page_size: usize,
+        first_page: Option<&mut Page<T>>,
+        max_items: Option<usize>,
+    ) -> Result<Vec<T>>
     where
-        T: serde::de::DeserializeOwned + std::fmt::Debug,
+        T: serde::de::DeserializeOwned,
     {
-        const PAGE_LIMIT: usize = 50;
         const MAX_PARALLEL: usize = 4;
 
         let mut all_items = Vec::new();
         let mut offset = 0;
+        let mut end = max_items.unwrap_or(usize::MAX);
         let mut n_jobs = 1;
 
-        // if count is 0 (i.e., unknown), set it to usize::MAX to fetch until no more items
-        if count == 0 {
-            count = usize::MAX;
+        // A metadata response can contain just the count, not a usable first page.
+        if let Some(page) = first_page.filter(|p| p.offset == 0) {
+            if page.total == 0 {
+                return Ok(all_items);
+            }
+            if page.limit > 0
+                && !page.items.is_empty()
+                && (page.next.is_some() || page.total <= page.limit)
+            {
+                end = end.min(page.total as usize);
+                offset = next_page_offset(page)?.unwrap_or(end);
+                all_items = std::mem::take(&mut page.items);
+                n_jobs = 2;
+            }
         }
 
-        while offset < count {
-            n_jobs = std::cmp::min(n_jobs, (count - offset).div_ceil(PAGE_LIMIT));
-
-            let mut futures = Vec::with_capacity(n_jobs);
-
-            for i in 0..n_jobs {
-                let current_offset = offset + i * PAGE_LIMIT;
-                let limit_str = PAGE_LIMIT.to_string();
-                let offset_str = current_offset.to_string();
-
-                futures.push(async move {
-                    let params = Query::from([
-                        ("market", "from_token"),
-                        ("limit", &limit_str),
-                        ("offset", &offset_str),
-                    ]);
-                    self.http_get::<rspotify::model::Page<T>>(base_url, &params)
-                        .await
-                });
-            }
-
-            let results = futures::future::try_join_all(futures).await?;
-
-            let mut found_partial_page = false;
-            for mut page in results {
-                if page.items.len() < PAGE_LIMIT {
-                    found_partial_page = true;
+        'paging: while offset < end {
+            let offsets = (offset..end).step_by(page_size).take(n_jobs);
+            let pages = futures::future::try_join_all(offsets.map(|start| async move {
+                let limit = page_size.min(end - start).to_string();
+                let start = start.to_string();
+                let params = Query::from([
+                    ("market", "from_token"),
+                    ("limit", &limit),
+                    ("offset", &start),
+                ]);
+                self.http_get::<Page<T>>(base_url, &params).await
+            }))
+            .await?;
+            for mut page in pages {
+                if page.offset as usize != offset {
+                    anyhow::bail!(
+                        "Unexpected page offset {} for {base_url}, expected {offset}",
+                        page.offset
+                    );
                 }
+                end = end.min(page.total as usize);
                 all_items.append(&mut page.items);
+                let Some(next) = next_page_offset(&page)? else {
+                    break 'paging;
+                };
+                let stride = next - offset;
+                offset = next;
+                if stride != page_size {
+                    // Replan misaligned offsets, but don't treat one short page as a new limit.
+                    page_size = page_size.min(page.limit as usize);
+                    break;
+                }
             }
-
-            if found_partial_page {
-                break;
-            }
-
-            offset += n_jobs * PAGE_LIMIT;
-            // gradually increase the number of parallel jobs, but do not exceed MAX_PARALLEL
-            n_jobs = std::cmp::min(n_jobs + 1, MAX_PARALLEL);
+            n_jobs = (n_jobs + 1).min(MAX_PARALLEL);
         }
-
+        all_items.truncate(end);
         Ok(all_items)
     }
 
@@ -1823,6 +1833,26 @@ impl AppClient {
     }
 }
 
+// A page may be short, and rspotify removes null entries. Use Spotify's continuation
+// offset, but keep sending requests to the configured endpoint with its original filters.
+fn next_page_offset<T: serde::de::DeserializeOwned>(page: &Page<T>) -> Result<Option<usize>> {
+    let Some(next) = &page.next else {
+        return Ok(None);
+    };
+    let url = reqwest::Url::parse(next).context("invalid Spotify next page URL")?;
+    let offset = url
+        .query_pairs()
+        .find(|(key, _)| key == "offset")
+        .context("missing Spotify next page offset")?
+        .1
+        .parse::<usize>()
+        .context("invalid Spotify next page offset")?;
+    if page.limit == 0 || offset <= page.offset as usize {
+        anyhow::bail!("Non-advancing Spotify page at offset {}", page.offset);
+    }
+    Ok(Some(offset))
+}
+
 fn move_seed_track_to_front(tracks: &mut Vec<Track>, seed_track: Track) {
     tracks.retain(|track| track.id != seed_track.id);
     tracks.insert(0, seed_track);
@@ -1883,9 +1913,9 @@ pub(crate) mod tests {
     use crate::state::{Context, Item, ItemId, Playlist, Track, TTL_CACHE_DURATION};
     use rspotify::model::{Id, PlayableId, PlayableItem, TrackId};
     #[cfg(feature = "streaming")]
-    use wiremock::matchers::{body_json, query_param};
+    use wiremock::matchers::body_json;
     use wiremock::{
-        matchers::{method, path},
+        matchers::{method, path, query_param},
         Mock, MockServer, ResponseTemplate,
     };
 
@@ -1985,6 +2015,204 @@ pub(crate) mod tests {
             "href": "", "external_urls": {}, "followers": {"total": 0}, "images": [],
             "items": {"href": "", "items": [], "limit": 50, "offset": 0, "total": 0}
         })
+    }
+
+    fn page_response(
+        offset: usize,
+        limit: usize,
+        total: usize,
+        items: impl serde::Serialize,
+    ) -> serde_json::Value {
+        let end = offset + limit;
+        serde_json::json!({
+            "href": "", "offset": offset, "limit": limit, "total": total, "items": items,
+            "next": (end < total).then(|| format!("https://api.spotify.com/v1/items?offset={end}"))
+        })
+    }
+
+    #[tokio::test]
+    async fn pagination_reuses_playlist_items_and_preserves_order_across_pages() {
+        let server = MockServer::start().await;
+        let (app, _) = mock_app(&server).await;
+        let mut playlist = playlist_response();
+        let mut track = serde_json::to_value(local_playback()).unwrap()["item"].take();
+        let mut page = |offset: usize, limit: usize| {
+            let items: Vec<_> = (offset..offset + limit)
+                .map(|i| {
+                    track["id"] = i.to_string().into();
+                    serde_json::json!({"is_local": false, "item": track})
+                })
+                .collect();
+            page_response(offset, limit, 548, items)
+        };
+        playlist["items"] = page(0, 100);
+        expect_get(&server, "/v1/playlists/mix", playlist).await;
+        for offset in (100..548).step_by(100) {
+            let limit = 100.min(548 - offset);
+            let mut response = ResponseTemplate::new(200).set_body_json(page(offset, limit));
+            if offset == 100 {
+                response = response.set_delay(std::time::Duration::from_millis(30));
+            }
+            Mock::given(method("GET"))
+                .and(path("/v1/playlists/mix/items"))
+                .and(query_param("offset", offset.to_string()))
+                .and(query_param("limit", limit.to_string()))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let Context::Playlist { tracks, .. } = app
+            .playlist_context(rspotify::model::PlaylistId::from_id("mix").unwrap())
+            .await
+            .unwrap()
+        else {
+            panic!("expected playlist")
+        };
+        assert_eq!(tracks.len(), 548);
+        assert!(tracks
+            .iter()
+            .enumerate()
+            .all(|(i, t)| t.id.id() == i.to_string()));
+        assert_eq!(server.received_requests().await.unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn pagination_bounds_requests_by_total_and_cap() {
+        for (total, cap, limits) in [
+            (100, Some(0), vec![]),
+            (100, Some(10), vec![10]),
+            (100, Some(51), vec![50, 1]),
+            (50, None, vec![50]),
+            (51, None, vec![50, 1]),
+        ] {
+            let server = MockServer::start().await;
+            let (app, _) = mock_app(&server).await;
+            let mut offset = 0;
+            for limit in limits {
+                let end = offset + limit;
+                let page = page_response(offset, limit, total, (offset..end).collect::<Vec<_>>());
+                Mock::given(method("GET"))
+                    .and(path("/v1/me/top/tracks"))
+                    .and(query_param("offset", offset.to_string()))
+                    .and(query_param("limit", limit.to_string()))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                offset = end;
+            }
+            let items = app
+                .all_paging_items::<usize>("me/top/tracks", 50, None, cap)
+                .await
+                .unwrap();
+            assert_eq!(items, (0..offset).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn pagination_uses_server_stride_even_when_null_items_are_filtered() {
+        let server = MockServer::start().await;
+        let (app, _) = mock_app(&server).await;
+        expect_get(
+            &server,
+            "/v1/me/tracks",
+            page_response(0, 2, 4, [Some(1), None]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me/tracks"))
+            .and(query_param("offset", "2"))
+            .and(query_param("limit", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page_response(2, 2, 4, [3, 4])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            app.all_paging_items::<usize>("me/tracks", 50, None, None)
+                .await
+                .unwrap(),
+            [1, 3, 4]
+        );
+    }
+
+    #[tokio::test]
+    async fn pagination_follows_the_next_offset_when_a_page_is_short() {
+        for embedded in [true, false] {
+            let server = MockServer::start().await;
+            let (app, _) = mock_app(&server).await;
+            let mut first = page_response(0, 2, 5, [1, 2]);
+            first["limit"] = 50.into();
+            let mut page = if embedded {
+                Some(serde_json::from_value(first).unwrap())
+            } else {
+                expect_get(&server, "/v1/albums/id/tracks", first).await;
+                None
+            };
+            Mock::given(method("GET"))
+                .and(path("/v1/albums/id/tracks"))
+                .and(query_param("offset", "2"))
+                .and(query_param("limit", "3"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page_response(
+                    2,
+                    3,
+                    5,
+                    [3, 4, 5],
+                )))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let items = app
+                .all_paging_items::<usize>("albums/id/tracks", 50, page.as_mut(), None)
+                .await
+                .unwrap();
+            assert_eq!(items, [1, 2, 3, 4, 5]);
+        }
+    }
+
+    #[tokio::test]
+    async fn pagination_does_not_return_partial_results_on_failure() {
+        let server = MockServer::start().await;
+        let (app, _) = mock_app(&server).await;
+        let mut page = serde_json::from_value(page_response(0, 1, 2, [1])).unwrap();
+        expect_status(&server, "GET", "/v1/albums/id/tracks", 500).await;
+        assert!(app
+            .all_paging_items::<usize>("albums/id/tracks", 50, Some(&mut page), None)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn pagination_artist_albums_uses_initial_get_route() {
+        let primary = MockServer::start().await;
+        let ncspot = MockServer::start().await;
+        let (mut app, _) = mock_app(&primary).await;
+        app.api_client = WebApiClient::new(
+            client(&primary, false).await,
+            Some(client(&ncspot, false).await),
+        );
+        for (server, limit) in [(&primary, "10"), (&ncspot, "50")] {
+            Mock::given(method("GET"))
+                .and(path("/v1/artists/artist/albums"))
+                .and(query_param("limit", limit))
+                .and(query_param("include_groups", "album,single"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page_response(
+                    0,
+                    50,
+                    0,
+                    Vec::<usize>::new(),
+                )))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+        let artist = rspotify::model::ArtistId::from_id("artist").unwrap();
+        app.artist_albums(artist.as_ref()).await.unwrap();
+        app.api_client = app
+            .api_client
+            .with_ncspot_only_get_endpoints(vec!["artists/".into()]);
+        app.artist_albums(artist).await.unwrap();
+        assert_eq!(primary.received_requests().await.unwrap().len(), 1);
     }
 
     fn sample_playlist() -> Playlist {
