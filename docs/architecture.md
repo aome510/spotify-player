@@ -47,6 +47,12 @@ flowchart TD
 - Queue page requests and watcher polls share one in-flight queue read, independent of the playback FIFO. Release it on success, error, or cancellation.
 - Spotify's playback API is eventually consistent. The one-second delay reduces stale reads but cannot guarantee freshness. Accept the returned snapshot even if it differs from local state. A failed required read clears playback before queued commands resume.
 
+## Library reads
+
+The dispatcher shares one read per library collection (playlists, saved albums, saved shows, followed artists). A successful membership edit or playlist creation cancels and replaces only an active read of that collection, so an interrupted startup load can still populate the other entries. Failed edits leave reads alone. During shutdown, revoke stale reads without starting replacements.
+
+Cancellation can race completion. Only the current task ID may publish a collection, schedule its background file-cache write, or release ownership on failure or cancellation. These reads run independently of playback, playlist contexts, and the Liked Tracks refresh below.
+
 ## Context loading
 
 ```mermaid

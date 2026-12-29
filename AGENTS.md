@@ -40,6 +40,7 @@ Responsibilities in `spotify_player/src/`:
 Cross-cutting invariants:
 
 - Event/UI threads never await API calls. `AppClient::handle_request` takes captured inputs, not shared state. Only `RequestDispatcher` publishes playback results.
+- Only the current dispatcher task may publish a library collection. Successful edits replace an active read of that collection; Liked Tracks uses its own context refresh.
 - Identify who owns each piece of state, avoid a second source of truth, and match guarantees to the data (e.g., stale results must not overwrite live state, whereas a failed startup cache write only logs a warning).
 - **Before modifying `client/`, `state/`, or `streaming.rs`**, read [docs/architecture.md](docs/architecture.md) for the request flow, playback FIFO, session reconnect, and context-loading invariants.
 

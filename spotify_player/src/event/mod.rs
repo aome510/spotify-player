@@ -1,5 +1,5 @@
 use crate::{
-    client::{ClientRequest, PlayerRequest},
+    client::{ClientRequest, LibraryCollection, PlayerRequest},
     command::{
         self, construct_artist_actions, Action, ActionContext, ActionTarget, Command,
         CommandOrAction,
@@ -221,7 +221,7 @@ pub fn handle_action_in_context(
                 Ok(true)
             }
             Action::AddToPlaylist => {
-                client_pub.send(ClientRequest::GetUserPlaylists)?;
+                client_pub.send(ClientRequest::GetLibrary(LibraryCollection::Playlists))?;
                 ui.popup = Some(PopupState::UserPlaylistList(
                     PlaylistPopupAction::AddTrack {
                         folder_id: 0,
@@ -426,7 +426,7 @@ pub fn handle_action_in_context(
                 Ok(true)
             }
             Action::AddToPlaylist => {
-                client_pub.send(ClientRequest::GetUserPlaylists)?;
+                client_pub.send(ClientRequest::GetLibrary(LibraryCollection::Playlists))?;
                 ui.popup = Some(PopupState::UserPlaylistList(
                     PlaylistPopupAction::AddEpisode {
                         folder_id: 0,
@@ -646,7 +646,7 @@ fn handle_global_command(
             });
         }
         Command::BrowseUserPlaylists => {
-            client_pub.send(ClientRequest::GetUserPlaylists)?;
+            client_pub.send(ClientRequest::GetLibrary(LibraryCollection::Playlists))?;
             ui.popup = Some(PopupState::UserPlaylistList(
                 PlaylistPopupAction::Browse {
                     folder_id: 0,
@@ -656,11 +656,13 @@ fn handle_global_command(
             ));
         }
         Command::BrowseUserFollowedArtists => {
-            client_pub.send(ClientRequest::GetUserFollowedArtists)?;
+            client_pub.send(ClientRequest::GetLibrary(
+                LibraryCollection::FollowedArtists,
+            ))?;
             ui.popup = Some(PopupState::UserFollowedArtistList(ListState::default()));
         }
         Command::BrowseUserSavedAlbums => {
-            client_pub.send(ClientRequest::GetUserSavedAlbums)?;
+            client_pub.send(ClientRequest::GetLibrary(LibraryCollection::SavedAlbums))?;
             ui.popup = Some(PopupState::UserSavedAlbumList(ListState::default()));
         }
         Command::TopTrackPage => {

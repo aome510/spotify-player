@@ -11,7 +11,9 @@ use tokio::{
 };
 use tracing::{Instrument, Span};
 
-use super::{handlers, AppClient, ClientRequest, ClientResponse, PlaylistChange};
+use super::{
+    handlers, AppClient, ClientRequest, ClientResponse, LibraryCollection, PlaylistChange,
+};
 use crate::state::{
     store_data_into_file_cache, Context, ContextId, ContextPageType, FileCacheKey, Item, ItemId,
     MemoryCaches, PageState, PlaylistFolderItem, SharedState, UserData, TTL_CACHE_DURATION,
@@ -80,6 +82,7 @@ pub struct RequestDispatcher<'a> {
     // A URI can be reused after invalidation while its old task is still running.
     contexts: HashMap<String, Id>,
     liked_refresh: LikedRefresh,
+    library_reads: HashMap<LibraryCollection, AbortHandle>,
     queue_refresh: Option<Id>,
     playback: PlaybackTask,
     commands: VecDeque<ClientRequest>,
@@ -94,6 +97,7 @@ impl<'a> RequestDispatcher<'a> {
             tasks: JoinSet::new(),
             contexts: HashMap::new(),
             liked_refresh: LikedRefresh::None,
+            library_reads: HashMap::new(),
             queue_refresh: None,
             playback: PlaybackTask::Idle,
             commands: VecDeque::new(),
@@ -197,6 +201,24 @@ impl<'a> RequestDispatcher<'a> {
         uri != USER_LIKED_TRACKS_URI || self.liked_refresh != LikedRefresh::Invalidated
     }
 
+    fn restart_library_read(&mut self, collection: LibraryCollection) {
+        if let Some(task) = self.library_reads.remove(&collection) {
+            task.abort();
+            // An interrupted startup read may be the only source of the other entries.
+            if !self.closed {
+                self.dispatch(ClientRequest::GetLibrary(collection));
+            }
+        }
+    }
+
+    fn finish_library_read(&mut self, collection: LibraryCollection, id: Id) -> bool {
+        if self.library_reads.get(&collection).map(AbortHandle::id) != Some(id) {
+            return false;
+        }
+        self.library_reads.remove(&collection);
+        true
+    }
+
     fn dispatch(&mut self, request: ClientRequest) {
         let data = &self.state.data;
         match &request {
@@ -219,6 +241,14 @@ impl<'a> RequestDispatcher<'a> {
             ClientRequest::GetCurrentUserQueue => {
                 if self.queue_refresh.is_none() {
                     self.queue_refresh = Some(self.spawn_request(request).id());
+                }
+                return;
+            }
+            ClientRequest::GetLibrary(collection) => {
+                if !self.library_reads.contains_key(collection) {
+                    let collection = *collection;
+                    let task = self.spawn_request(request);
+                    self.library_reads.insert(collection, task);
                 }
                 return;
             }
@@ -327,6 +357,7 @@ impl<'a> RequestDispatcher<'a> {
         }
         if result.is_err() {
             self.contexts.retain(|_, owner| *owner != id);
+            self.library_reads.retain(|_, task| task.id() != id);
         }
         if !self.closed
             && self.liked_refresh != LikedRefresh::None
@@ -424,6 +455,9 @@ impl<'a> RequestDispatcher<'a> {
                     .insert(category_id, playlists);
             }
             Response::UserPlaylists(playlists) => {
+                if !self.finish_library_read(LibraryCollection::Playlists, id) {
+                    return Ok(());
+                }
                 let node = state.data.read().user_data.playlist_folder_node.clone();
                 let playlists = if let Some(node) = node.filter(|n| !n.children.is_empty()) {
                     crate::playlist_folders::structurize(playlists, &node.children)
@@ -437,14 +471,23 @@ impl<'a> RequestDispatcher<'a> {
                 self.cache_library(FileCacheKey::Playlists, |user| &user.playlists);
             }
             Response::UserSavedAlbums(albums) => {
+                if !self.finish_library_read(LibraryCollection::SavedAlbums, id) {
+                    return Ok(());
+                }
                 state.data.write().user_data.saved_albums = albums;
                 self.cache_library(FileCacheKey::SavedAlbums, |user| &user.saved_albums);
             }
             Response::UserSavedShows(shows) => {
+                if !self.finish_library_read(LibraryCollection::SavedShows, id) {
+                    return Ok(());
+                }
                 state.data.write().user_data.saved_shows = shows;
                 self.cache_library(FileCacheKey::SavedShows, |user| &user.saved_shows);
             }
             Response::UserFollowedArtists(artists) => {
+                if !self.finish_library_read(LibraryCollection::FollowedArtists, id) {
+                    return Ok(());
+                }
                 state.data.write().user_data.followed_artists = artists;
                 self.cache_library(FileCacheKey::FollowedArtists, |user| &user.followed_artists);
             }
@@ -505,14 +548,26 @@ impl<'a> RequestDispatcher<'a> {
                 }
             }
             Response::AddedToLibrary(item) => {
-                if matches!(*item, Item::Track(_)) {
-                    self.invalidate_liked_tracks();
+                match *item {
+                    Item::Track(_) => self.invalidate_liked_tracks(),
+                    Item::Album(_) => self.restart_library_read(LibraryCollection::SavedAlbums),
+                    Item::Show(_) => self.restart_library_read(LibraryCollection::SavedShows),
+                    Item::Artist(_) => {
+                        self.restart_library_read(LibraryCollection::FollowedArtists);
+                    }
+                    Item::Playlist(_) => self.restart_library_read(LibraryCollection::Playlists),
                 }
                 state.data.write().user_data.add(*item);
             }
             Response::DeletedFromLibrary(item) => {
-                if matches!(item, ItemId::Track(_)) {
-                    self.invalidate_liked_tracks();
+                match item {
+                    ItemId::Track(_) => self.invalidate_liked_tracks(),
+                    ItemId::Album(_) => self.restart_library_read(LibraryCollection::SavedAlbums),
+                    ItemId::Show(_) => self.restart_library_read(LibraryCollection::SavedShows),
+                    ItemId::Artist(_) => {
+                        self.restart_library_read(LibraryCollection::FollowedArtists);
+                    }
+                    ItemId::Playlist(_) => self.restart_library_read(LibraryCollection::Playlists),
                 }
                 state.data.write().user_data.remove(&item);
             }
@@ -532,7 +587,7 @@ mod tests {
         expect_get, expect_request, expect_status, local_playback, mock_app, playlist_response,
     };
     use crate::client::PlayerRequest;
-    use crate::state::{PlaylistId, TrackId};
+    use crate::state::{AlbumId, PlaylistId, TrackId};
     use wiremock::{
         matchers::{method, path},
         Mock, MockServer, ResponseTemplate,
@@ -1127,6 +1182,149 @@ mod tests {
         state.data.write().caches.context.remove(&id.uri());
         dispatcher.apply(old, result.unwrap()).unwrap();
         assert!(!state.data.read().caches.context.contains_key(&id.uri()));
+    }
+
+    #[tokio::test]
+    async fn saved_albums_read_cannot_undo_removal_or_replace_a_newer_read() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let page = |ids: &[&str]| {
+            let items: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "added_at": "2025-01-01T00:00:00Z",
+                        "album": {
+                            "id": id, "name": id, "album_type": "album", "artists": [],
+                            "copyrights": [], "external_ids": {}, "external_urls": {},
+                            "href": "", "images": [], "release_date": "2025",
+                            "release_date_precision": "year", "tracks": playlist_response()["items"]
+                        }
+                    })
+                })
+                .collect();
+            serde_json::json!({"href": "", "items": items, "limit": 50, "offset": 0, "total": ids.len()})
+        };
+        let read = ClientRequest::GetLibrary(LibraryCollection::SavedAlbums);
+        let remove =
+            ClientRequest::DeleteFromLibrary(ItemId::Album(AlbumId::from_id("A").unwrap()));
+        let albums = || {
+            state
+                .data
+                .read()
+                .user_data
+                .saved_albums
+                .iter()
+                .map(|album| album.id.id().to_owned())
+                .collect::<Vec<_>>()
+        };
+        for old_finishes_last in [false, true] {
+            expect_get(&server, "/v1/me/albums", page(&["A"])).await;
+            dispatcher.dispatch(read.clone());
+            let (valid, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
+            expect_status(&server, "DELETE", "/v1/me/library", 403).await;
+            assert!(dispatcher.execute(remove.clone()).await.is_err());
+            dispatcher.finish(valid, result).unwrap();
+            assert_eq!(albums(), ["A"]);
+
+            // Hold the pre-edit snapshot at the publication boundary, even if cancellation races it.
+            expect_get(&server, "/v1/me/albums", page(&["A", "B"])).await;
+            dispatcher.dispatch(read.clone());
+            let (old, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
+            expect_status(&server, "DELETE", "/v1/me/library", 204).await;
+            expect_get(&server, "/v1/me/albums", page(&["B"])).await;
+            dispatcher.dispatch(remove.clone());
+            dispatcher.complete_next().await.unwrap();
+            assert!(albums().is_empty());
+            if old_finishes_last {
+                dispatcher.complete_next().await.unwrap();
+            }
+            dispatcher.finish(old, result).unwrap();
+            if !old_finishes_last {
+                assert!(albums().is_empty());
+                dispatcher.complete_next().await.unwrap();
+            }
+            assert_eq!(albums(), ["B"]);
+            assert!(dispatcher.tasks.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_playlist_reload_keeps_the_new_playlist_and_allows_retry() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let read = ClientRequest::GetLibrary(LibraryCollection::Playlists);
+        let playlist = playlist_response();
+        let mut page = playlist["items"].clone();
+        expect_get(&server, "/v1/me/playlists", &page).await;
+        dispatcher.dispatch(read.clone());
+        let (old, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
+
+        expect_request(
+            &server,
+            "POST",
+            "/v1/me/playlists",
+            ResponseTemplate::new(201).set_body_json(&playlist),
+        )
+        .await;
+        expect_status(&server, "GET", "/v1/me/playlists", 500).await;
+        dispatcher.dispatch(ClientRequest::CreatePlaylist {
+            user_id: Some(crate::state::UserId::from_id("user").unwrap()),
+            playlist_name: "mix".into(),
+            public: false,
+            collab: false,
+            desc: String::new(),
+        });
+        dispatcher.complete_next().await.unwrap();
+        assert!(dispatcher.complete_next().await.is_err());
+        dispatcher.finish(old, result).unwrap();
+        assert!(matches!(
+            state.data.read().user_data.playlists.as_slice(),
+            [PlaylistFolderItem::Playlist(p)] if p.id.id() == "mix"
+        ));
+
+        page["items"] = serde_json::json!([playlist]);
+        page["total"] = 1.into();
+        expect_get(&server, "/v1/me/playlists", page).await;
+        dispatcher.execute(read).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_album_reads_coalesce_without_blocking_playback_or_other_collections() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        state.player.write().apply_playback(Some(local_playback()));
+        let read = ClientRequest::GetLibrary(LibraryCollection::SavedAlbums);
+        let stalled = Mock::given(method("GET"))
+            .and(path("/v1/me/albums"))
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(60)))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        expect_status(&server, "PUT", "/v1/me/player/pause", 204).await;
+        expect_get(&server, "/v1/me/shows", &playlist_response()["items"]).await;
+        dispatcher.dispatch(read.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stalled.wait_until_satisfied().await;
+            dispatcher.dispatch(read.clone());
+            dispatcher.dispatch(ClientRequest::GetLibrary(LibraryCollection::SavedShows));
+            dispatcher.dispatch(ClientRequest::Player(PlayerRequest::ResumePause));
+            dispatcher.complete_next().await.unwrap();
+            dispatcher.complete_next().await.unwrap();
+        })
+        .await
+        .expect("playback and shows should finish before albums");
+        assert!(!state.player.read().current_playback().unwrap().is_playing);
+        assert_eq!(dispatcher.tasks.len(), 1);
+
+        dispatcher.tasks.abort_all();
+        assert!(dispatcher.complete_next().await.is_err());
+        drop(stalled);
+        expect_get(&server, "/v1/me/albums", &playlist_response()["items"]).await;
+        dispatcher.execute(read).await.unwrap();
     }
 
     #[tokio::test]
