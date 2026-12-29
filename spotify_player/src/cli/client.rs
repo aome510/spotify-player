@@ -699,6 +699,20 @@ async fn handle_playlist_request(client: &AppClient, command: PlaylistCommand) -
 
 const TRACK_BUFFER_CAP: usize = 100;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+struct TrackData {
+    id: TrackId<'static>,
+    name: String,
+}
+
+/// Returns the unique tracks of `from` that are not in `to`, in the order of `from`.
+fn missing_tracks<'a>(from: &'a [TrackData], to: &HashSet<TrackData>) -> Vec<&'a TrackData> {
+    let mut seen = HashSet::new();
+    from.iter()
+        .filter(|t| !to.contains(t) && seen.insert(*t))
+        .collect()
+}
+
 /// Imports a playlist into another playlist.
 ///
 /// All tracks from the `import_from` playlist are added to the `import_to` playlist if they are not in there already.
@@ -711,11 +725,6 @@ async fn playlist_import(
     import_to: PlaylistId<'static>,
     delete: bool,
 ) -> Result<String> {
-    #[derive(Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
-    struct TrackData {
-        id: TrackId<'static>,
-        name: String,
-    }
     // Get playlists' info
     let (from_tracks, from_name) = match client.playlist_context(import_from.clone()).await? {
         Context::Playlist { tracks, playlist } => (
@@ -749,9 +758,10 @@ async fn playlist_import(
     }
     // Construct hash sets of the playlists' track IDs
     let to_hash_set: HashSet<TrackData> = to_tracks.collect::<HashSet<_>>();
-    let from_hash_set: HashSet<TrackData> = from_tracks.collect::<HashSet<_>>();
+    let from_tracks: Vec<TrackData> = from_tracks.collect();
+    let from_hash_set: HashSet<TrackData> = from_tracks.iter().cloned().collect();
 
-    let mut new_tracks_hash_set = &from_hash_set - &to_hash_set;
+    let mut new_tracks = missing_tracks(&from_tracks, &to_hash_set);
 
     let mut result = String::new();
     writeln!(
@@ -775,7 +785,7 @@ async fn playlist_import(
             serde_json::from_slice(&hash_set_bytes).context("Deserialize playlist import data")?;
 
         // Only consider new tracks that were not included in the previous import.
-        new_tracks_hash_set = &new_tracks_hash_set - &old_from_hash_set;
+        new_tracks.retain(|t| !old_from_hash_set.contains(t));
 
         // If `delete` option is specified, delete previously imported tracks that are not in the current `from` playlist
         let deleted_hash_set = &old_from_hash_set - &from_hash_set;
@@ -817,7 +827,7 @@ async fn playlist_import(
     writeln!(result, "New tracks imported to {to_name}: ").unwrap();
 
     track_buff = Vec::new();
-    for t in &new_tracks_hash_set {
+    for t in &new_tracks {
         track_buff.push(PlayableId::Track(t.id.as_ref()));
 
         if track_buff.len() == TRACK_BUFFER_CAP {
@@ -907,6 +917,21 @@ mod tests {
     use super::*;
     use crate::client::tests::{local_playback, mock_app};
     use wiremock::MockServer;
+
+    #[test]
+    fn missing_tracks_keep_the_source_playlist_order() {
+        let track = |i: usize| TrackData {
+            id: TrackId::from_id(format!("track{i}")).unwrap(),
+            name: format!("Track {i}"),
+        };
+        let mut from: Vec<_> = (0..20).rev().map(track).collect();
+        from.push(track(5));
+        let to = HashSet::from([track(3), track(30)]);
+
+        let expected: Vec<_> = (0..20).rev().filter(|i| *i != 3).map(track).collect();
+        let missing: Vec<_> = missing_tracks(&from, &to).into_iter().cloned().collect();
+        assert_eq!(missing, expected);
+    }
 
     #[tokio::test]
     async fn tui_and_socket_controls_share_one_fifo_without_extra_reads() {
