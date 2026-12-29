@@ -126,6 +126,8 @@ pub struct AppConfig {
 
     #[cfg(feature = "streaming")]
     pub enable_audio_visualization: bool,
+    #[cfg(feature = "streaming")]
+    pub audio_visualization_delay_ms: u64,
 
     #[cfg(feature = "notify")]
     pub enable_notify: bool,
@@ -400,6 +402,8 @@ impl Default for AppConfig {
 
             #[cfg(feature = "streaming")]
             enable_audio_visualization: false,
+            #[cfg(feature = "streaming")]
+            audio_visualization_delay_ms: 0,
 
             #[cfg(feature = "notify")]
             enable_notify: true,
