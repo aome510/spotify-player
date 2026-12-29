@@ -23,6 +23,14 @@ pub enum PlayerRequest {
     StartPlayback(Playback, Option<bool>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LibraryCollection {
+    Playlists,
+    SavedAlbums,
+    SavedShows,
+    FollowedArtists,
+}
+
 #[derive(Clone, derive_more::Debug)]
 /// A request to the client
 pub enum ClientRequest {
@@ -30,10 +38,7 @@ pub enum ClientRequest {
     GetDevices,
     GetBrowseCategories,
     GetBrowseCategoryPlaylists(Category),
-    GetUserPlaylists,
-    GetUserSavedAlbums,
-    GetUserSavedShows,
-    GetUserFollowedArtists,
+    GetLibrary(LibraryCollection),
     GetContext(ContextId),
     GetCurrentPlayback,
     Search(String),

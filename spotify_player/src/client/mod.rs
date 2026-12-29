@@ -576,16 +576,16 @@ impl AppClient {
                 }
                 Response::Devices(devices)
             }
-            ClientRequest::GetUserPlaylists => {
+            ClientRequest::GetLibrary(LibraryCollection::Playlists) => {
                 Response::UserPlaylists(self.current_user_playlists().await?)
             }
-            ClientRequest::GetUserFollowedArtists => {
+            ClientRequest::GetLibrary(LibraryCollection::FollowedArtists) => {
                 Response::UserFollowedArtists(self.current_user_followed_artists().await?)
             }
-            ClientRequest::GetUserSavedAlbums => {
+            ClientRequest::GetLibrary(LibraryCollection::SavedAlbums) => {
                 Response::UserSavedAlbums(self.current_user_saved_albums().await?)
             }
-            ClientRequest::GetUserSavedShows => {
+            ClientRequest::GetLibrary(LibraryCollection::SavedShows) => {
                 Response::UserSavedShows(self.current_user_saved_shows().await?)
             }
             ClientRequest::GetContext(id) => self.get_context(id).await?,

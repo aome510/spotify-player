@@ -578,6 +578,8 @@ By default, cache files are stored in `$HOME/.cache/spotify-player` (logs, crede
 
 The app uses cached library data to speed up startup. It may show older data until the next successful refresh from Spotify. The app displays refreshed data without waiting for the cache to be written to disk.
 
+If you save or remove an album or show, follow or unfollow an artist or playlist, or create a playlist while the list is loading, the app restarts that list's refresh after the edit succeeds. This prevents the earlier response from undoing the edit on screen.
+
 ### Logging
 
 Logs are stored in `$APP_CACHE_FOLDER/spotify-player-*.log`. For debugging or issues, check the backtrace file in `$APP_CACHE_FOLDER/spotify-player-*.backtrace`.

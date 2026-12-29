@@ -22,6 +22,7 @@ use std::{collections::VecDeque, io::Write, sync::Arc};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use crate::client::{ClientRequest, LibraryCollection};
 use crate::config::apply_config_override;
 
 fn init_logging(
@@ -104,7 +105,7 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
     }
 
     // client channels
-    let (client_pub, client_sub) = flume::unbounded::<client::ClientRequest>();
+    let (client_pub, client_sub) = flume::unbounded::<ClientRequest>();
 
     #[cfg(feature = "pulseaudio-backend")]
     {
@@ -141,21 +142,25 @@ async fn start_app(state: &state::SharedState) -> Result<()> {
         .new_session(Some(state), true)
         .await
         .context("initialize new Spotify session")?;
-    client_pub.send(client::ClientRequest::InitializePlayback(playback_init))?;
+    client_pub.send(ClientRequest::InitializePlayback(playback_init))?;
 
     // request user data
-    client_pub.send(client::ClientRequest::GetCurrentUser)?;
-    client_pub.send(client::ClientRequest::GetUserPlaylists)?;
-    client_pub.send(client::ClientRequest::GetUserFollowedArtists)?;
-    client_pub.send(client::ClientRequest::GetUserSavedAlbums)?;
+    client_pub.send(ClientRequest::GetCurrentUser)?;
+    for collection in [
+        LibraryCollection::Playlists,
+        LibraryCollection::FollowedArtists,
+        LibraryCollection::SavedAlbums,
+    ] {
+        client_pub.send(ClientRequest::GetLibrary(collection))?;
+    }
     // Loading all liked tracks takes one request per 50 tracks, which can hit Spotify's rate
     // limit for large libraries. When disabled, they are loaded when the liked tracks page is opened.
     if config::get_config().app_config.load_liked_tracks_on_startup {
-        client_pub.send(client::ClientRequest::GetContext(state::ContextId::Tracks(
+        client_pub.send(ClientRequest::GetContext(state::ContextId::Tracks(
             state::USER_LIKED_TRACKS_ID.to_owned(),
         )))?;
     }
-    client_pub.send(client::ClientRequest::GetUserSavedShows)?;
+    client_pub.send(ClientRequest::GetLibrary(LibraryCollection::SavedShows))?;
 
     // client socket task (for handling CLI commands)
     tokio::task::spawn({
