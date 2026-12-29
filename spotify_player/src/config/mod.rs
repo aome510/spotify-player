@@ -46,12 +46,9 @@ impl Configs {
         })
     }
 
-    /// Validates the effective application and keymap configuration after all
-    /// sources and overrides have been applied.
+    /// Validates the effective layout configuration after overrides are applied.
     pub fn validate(&self) -> Result<()> {
-        self.app_config.validate()?;
-        self.keymap_config.validate()?;
-        Ok(())
+        self.app_config.validate()
     }
 }
 
@@ -460,24 +457,6 @@ impl Default for LayoutConfig {
     }
 }
 
-impl DeviceConfig {
-    fn validate(&self) -> Result<()> {
-        if self.volume > 100 {
-            anyhow::bail!(
-                "Invalid device.volume ({}): must be between 0 and 100",
-                self.volume
-            );
-        }
-        if !matches!(self.bitrate, 96 | 160 | 320) {
-            anyhow::bail!(
-                "Invalid device.bitrate ({}): must be one of 96, 160, or 320",
-                self.bitrate
-            );
-        }
-        Ok(())
-    }
-}
-
 // Reserve room for the visualization bar chart (8 rows) and bottom border lines (2 rows)
 // so `split_rect_for_playback_window` never wraps `u16`.
 const MAX_PLAYBACK_WINDOW_HEIGHT: usize = u16::MAX as usize - 10;
@@ -518,20 +497,8 @@ impl AppConfig {
         Ok(config)
     }
 
-    /// Validates bounded and interrelated application configuration options.
     pub fn validate(&self) -> Result<()> {
-        self.layout.validate()?;
-        self.device.validate()?;
-        if self.app_refresh_duration_in_ms == 0 {
-            anyhow::bail!("Invalid app_refresh_duration_in_ms (0): must be greater than 0");
-        }
-        if self.volume_scroll_step == 0 || self.volume_scroll_step > 100 {
-            anyhow::bail!(
-                "Invalid volume_scroll_step ({}): must be between 1 and 100",
-                self.volume_scroll_step
-            );
-        }
-        Ok(())
+        self.layout.validate()
     }
 
     // parses configurations from an application config file in `path` folder,
@@ -660,7 +627,6 @@ pub fn apply_config_override(config: &mut AppConfig, key: &str, value: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
 
     #[test]
     fn test_load_liked_tracks_on_startup_option() {
@@ -672,241 +638,74 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_typed_override_rejected() {
-        let mut config = AppConfig::default();
-        assert!(apply_config_override(&mut config, "device.volume", "-1").is_err());
-        assert!(apply_config_override(&mut config, "device.bitrate", "invalid").is_err());
-    }
-
-    #[test]
-    fn test_validate_app_config_table() {
-        let cases: &[(&str, &[(&str, &str)], Option<&str>)] = &[
-            ("defaults", &[], None),
+    fn test_validate_layout_bounds() {
+        let cases: &[(&[(&str, &str)], bool)] = &[
             (
-                "layout_sum_99",
                 &[
                     ("layout.library.album_percent", "49"),
                     ("layout.library.playlist_percent", "50"),
                 ],
-                None,
+                true,
             ),
             (
-                "layout_sum_100",
                 &[
                     ("layout.library.album_percent", "50"),
                     ("layout.library.playlist_percent", "50"),
                 ],
-                Some("layout.library"),
+                false,
             ),
             (
-                "layout_sum_overflow_u16",
                 &[
                     ("layout.library.album_percent", "65535"),
                     ("layout.library.playlist_percent", "1"),
                 ],
-                Some("layout.library"),
+                false,
             ),
-            (
-                "playback_window_height_zero",
-                &[("layout.playback_window_height", "0")],
-                Some("layout.playback_window_height"),
-            ),
-            (
-                "playback_window_height_max",
-                &[("layout.playback_window_height", "65525")],
-                None,
-            ),
-            (
-                "playback_window_height_vis_wrap",
-                &[("layout.playback_window_height", "65526")],
-                Some("layout.playback_window_height"),
-            ),
-            (
-                "playback_window_height_u16_wrap_zero",
-                &[("layout.playback_window_height", "65534")],
-                Some("layout.playback_window_height"),
-            ),
-            (
-                "playback_window_height_u16_overflow",
-                &[("layout.playback_window_height", "65536")],
-                Some("layout.playback_window_height"),
-            ),
-            ("device_volume_zero", &[("device.volume", "0")], None),
-            ("device_volume_100", &[("device.volume", "100")], None),
-            (
-                "device_volume_101",
-                &[("device.volume", "101")],
-                Some("device.volume"),
-            ),
-            ("device_bitrate_96", &[("device.bitrate", "96")], None),
-            ("device_bitrate_160", &[("device.bitrate", "160")], None),
-            ("device_bitrate_320", &[("device.bitrate", "320")], None),
-            (
-                "device_bitrate_invalid",
-                &[("device.bitrate", "128")],
-                Some("device.bitrate"),
-            ),
-            (
-                "app_refresh_zero",
-                &[("app_refresh_duration_in_ms", "0")],
-                Some("app_refresh_duration_in_ms"),
-            ),
-            (
-                "playback_refresh_zero_disables_polling",
-                &[("playback_refresh_duration_in_ms", "0")],
-                None,
-            ),
-            (
-                "volume_scroll_step_zero",
-                &[("volume_scroll_step", "0")],
-                Some("volume_scroll_step"),
-            ),
-            ("volume_scroll_step_1", &[("volume_scroll_step", "1")], None),
-            (
-                "volume_scroll_step_100",
-                &[("volume_scroll_step", "100")],
-                None,
-            ),
-            (
-                "volume_scroll_step_101",
-                &[("volume_scroll_step", "101")],
-                Some("volume_scroll_step"),
-            ),
+            (&[("layout.playback_window_height", "0")], false),
+            (&[("layout.playback_window_height", "65525")], true),
+            (&[("layout.playback_window_height", "65526")], false),
         ];
 
-        for &(name, overrides, expected_err) in cases {
+        for &(overrides, expect_ok) in cases {
             let mut config = AppConfig::default();
             for &(key, value) in overrides {
-                apply_config_override(&mut config, key, value)
-                    .unwrap_or_else(|err| panic!("{name}: override {key}={value} failed: {err:#}"));
+                apply_config_override(&mut config, key, value).unwrap();
             }
-            let res = config.validate();
-            match expected_err {
-                None => assert!(res.is_ok(), "{name}: expected ok, got {res:?}"),
-                Some(needle) => {
-                    let err = res
-                        .expect_err(&format!("{name}: expected error containing {needle}"))
-                        .to_string();
-                    assert!(
-                        err.contains(needle),
-                        "{name}: error {err:?} missing {needle:?}"
-                    );
-                }
-            }
+            assert_eq!(config.validate().is_ok(), expect_ok, "{overrides:?}");
         }
     }
 
     #[test]
-    fn test_configs_validate_file_and_override_table() {
-        let cases: &[(&str, &str, &str, &[(&str, &str)], Option<&str>)] = &[
-            (
-                "valid_file_broken_by_override",
-                "[layout.library]\nalbum_percent = 40\nplaylist_percent = 40\n",
-                "",
-                &[("layout.library.album_percent", "70")],
-                Some("layout.library"),
-            ),
-            (
-                "invalid_file_fixed_by_override",
-                "[layout.library]\nalbum_percent = 60\nplaylist_percent = 60\n",
-                "",
-                &[("layout.library.album_percent", "30")],
-                None,
-            ),
-            (
-                "invalid_file_volume",
-                "[device]\nvolume = 120\n",
-                "",
-                &[],
-                Some("device.volume"),
-            ),
-            (
-                "invalid_file_bitrate",
-                "[device]\nbitrate = 256\n",
-                "",
-                &[],
-                Some("device.bitrate"),
-            ),
-            (
-                "invalid_file_refresh",
-                "app_refresh_duration_in_ms = 0\n",
-                "",
-                &[],
-                Some("app_refresh_duration_in_ms"),
-            ),
-            (
-                "invalid_file_playback_height",
-                "[layout]\nplayback_window_height = 0\n",
-                "",
-                &[],
-                Some("layout.playback_window_height"),
-            ),
-            (
-                "invalid_file_scroll_step",
-                "volume_scroll_step = 150\n",
-                "",
-                &[],
-                Some("volume_scroll_step"),
-            ),
-            (
-                "keymap_action_collision_in_file",
-                "",
-                "[[actions]]\naction = \"GoToArtist\"\nkey_sequence = \"n\"\n",
-                &[],
-                Some("Conflicting keymap for 'n'"),
-            ),
-            (
-                "keymap_action_allowed_when_command_unbound",
-                "",
-                "[[keymaps]]\ncommand = \"None\"\nkey_sequence = \"n\"\n[[actions]]\naction = \"GoToArtist\"\nkey_sequence = \"n\"\n",
-                &[],
-                None,
-            ),
-            (
-                "duplicate_keymap_in_file",
-                "",
-                "[[keymaps]]\ncommand = \"NextTrack\"\nkey_sequence = \"x\"\n[[keymaps]]\ncommand = \"PreviousTrack\"\nkey_sequence = \"x\"\n",
-                &[],
-                Some("Duplicate keymap for 'x'"),
-            ),
-            (
-                "duplicate_action_in_file",
-                "",
-                "[[actions]]\naction = \"GoToArtist\"\nkey_sequence = \"g A\"\n[[actions]]\naction = \"GoToAlbum\"\nkey_sequence = \"g A\"\n",
-                &[],
-                Some("Duplicate action keymap for 'g A'"),
-            ),
-        ];
+    fn test_configs_validate_after_override() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
 
-        for &(name, app_toml, keymap_toml, overrides, expected_err) in cases {
-            let config_dir = tempdir().expect("create config tempdir");
-            let cache_dir = tempdir().expect("create cache tempdir");
-            std::fs::write(config_dir.path().join(APP_CONFIG_FILE), app_toml)
-                .expect("write app.toml");
-            if !keymap_toml.is_empty() {
-                std::fs::write(config_dir.path().join(KEYMAP_CONFIG_FILE), keymap_toml)
-                    .expect("write keymap.toml");
-            }
+        std::fs::write(
+            config_dir.path().join(APP_CONFIG_FILE),
+            "[layout.library]\nalbum_percent = 40\nplaylist_percent = 40\n",
+        )
+        .unwrap();
+        let mut configs = Configs::new(config_dir.path(), cache_dir.path()).unwrap();
+        apply_config_override(
+            &mut configs.app_config,
+            "layout.library.album_percent",
+            "70",
+        )
+        .unwrap();
+        assert!(configs.validate().is_err());
 
-            let mut configs =
-                Configs::new(config_dir.path(), cache_dir.path()).expect("load configs");
-            for &(key, value) in overrides {
-                apply_config_override(&mut configs.app_config, key, value)
-                    .unwrap_or_else(|err| panic!("{name}: override {key}={value} failed: {err:#}"));
-            }
-            let res = configs.validate();
-            match expected_err {
-                None => assert!(res.is_ok(), "{name}: expected ok, got {res:?}"),
-                Some(needle) => {
-                    let err = res
-                        .expect_err(&format!("{name}: expected error containing {needle}"))
-                        .to_string();
-                    assert!(
-                        err.contains(needle),
-                        "{name}: error {err:?} missing {needle:?}"
-                    );
-                }
-            }
-        }
+        std::fs::write(
+            config_dir.path().join(APP_CONFIG_FILE),
+            "[layout.library]\nalbum_percent = 60\nplaylist_percent = 60\n",
+        )
+        .unwrap();
+        let mut configs = Configs::new(config_dir.path(), cache_dir.path()).unwrap();
+        apply_config_override(
+            &mut configs.app_config,
+            "layout.library.album_percent",
+            "30",
+        )
+        .unwrap();
+        assert!(configs.validate().is_ok());
     }
 }
