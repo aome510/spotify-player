@@ -19,6 +19,7 @@ use crate::{
 
 use anyhow::Context as _;
 use anyhow::Result;
+use futures::{stream::FuturesOrdered, StreamExt as _};
 
 use librespot_core::SpotifyUri;
 #[cfg(feature = "streaming")]
@@ -1479,7 +1480,8 @@ impl AppClient {
 
         'paging: while offset < end {
             let offsets = (offset..end).step_by(page_size).take(n_jobs);
-            let pages = futures::future::try_join_all(offsets.map(|start| async move {
+            // An earlier page can invalidate later requests, including their errors.
+            let mut pages = FuturesOrdered::from_iter(offsets.map(|start| async move {
                 let limit = page_size.min(end - start).to_string();
                 let start = start.to_string();
                 let params = Query::from([
@@ -1488,9 +1490,9 @@ impl AppClient {
                     ("offset", &start),
                 ]);
                 self.http_get::<Page<T>>(base_url, &params).await
-            }))
-            .await?;
-            for mut page in pages {
+            }));
+            while let Some(result) = pages.next().await {
+                let mut page = result?;
                 if page.offset as usize != offset {
                     anyhow::bail!(
                         "Unexpected page offset {} for {base_url}, expected {offset}",
@@ -2185,9 +2187,16 @@ pub(crate) mod tests {
         let mut first = serde_json::from_value(page_response(0, 2, 6, [1, 2])).unwrap();
         let mut short = page_response(2, 1, 6, [3]);
         short["limit"] = 2.into();
+        // The obsolete prefetch may be cancelled before it reaches the server.
+        Mock::given(method("GET"))
+            .and(path("/v1/albums/id/tracks"))
+            .and(query_param("offset", "4"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page_response(4, 2, 6, [5, 6])))
+            .expect(0..=1)
+            .mount(&server)
+            .await;
         for (offset, limit, body) in [
             (2, 2, short),
-            (4, 2, page_response(4, 2, 6, [5, 6])),
             (3, 2, page_response(3, 2, 6, [4, 5])),
             (5, 1, page_response(5, 1, 6, [6])),
         ] {
@@ -2208,15 +2217,25 @@ pub(crate) mod tests {
         let mut first = serde_json::from_value(page_response(0, 2, 6, [1, 2])).unwrap();
         let mut shrunk = page_response(2, 2, 6, [3, 4]);
         shrunk["total"] = 3.into();
-        expect_page(&server, "/v1/albums/id/tracks", 2, 2, shrunk).await;
-        expect_page(
-            &server,
-            "/v1/albums/id/tracks",
-            4,
-            2,
-            page_response(4, 2, 3, [5]),
-        )
-        .await;
+        // The speculative request fails before the earlier page makes it obsolete.
+        Mock::given(method("GET"))
+            .and(path("/v1/albums/id/tracks"))
+            .and(query_param("offset", "2"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(shrunk)
+                    .set_delay(std::time::Duration::from_millis(30)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/albums/id/tracks"))
+            .and(query_param("offset", "4"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
         assert_eq!(
             app.all_paging_items::<usize>("albums/id/tracks", 2, Some(&mut first), None)
                 .await
