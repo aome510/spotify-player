@@ -272,10 +272,12 @@ impl WebApiClient {
         self.fallback.as_ref().unwrap_or(&self.primary)
     }
 
-    fn is_ncspot_only_get(&self, url: &str) -> bool {
-        self.ncspot_only_get_endpoints
-            .iter()
-            .any(|endpoint| url.starts_with(endpoint))
+    pub(super) fn get_uses_ncspot(&self, url: &str) -> bool {
+        self.fallback.is_none()
+            || self
+                .ncspot_only_get_endpoints
+                .iter()
+                .any(|endpoint| url.starts_with(endpoint))
     }
 
     fn fallback_status(url: &str, error: &ClientError) -> Option<reqwest::StatusCode> {
@@ -331,7 +333,7 @@ impl BaseClient for WebApiClient {
     }
 
     async fn api_get(&self, url: &str, payload: &Query<'_>) -> ClientResult<String> {
-        if self.is_ncspot_only_get(url) {
+        if self.get_uses_ncspot(url) {
             return self.ncspot().api_get(url, payload).await;
         }
 

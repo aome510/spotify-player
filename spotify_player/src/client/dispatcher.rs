@@ -624,18 +624,12 @@ mod tests {
 
     async fn playlist_server(loads: u64) -> MockServer {
         let server = MockServer::start().await;
-        let playlist = playlist_response();
-        for (url, body) in [
-            ("/v1/playlists/mix", &playlist),
-            ("/v1/playlists/mix/items", &playlist["items"]),
-        ] {
-            Mock::given(method("GET"))
-                .and(path(url))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(loads)
-                .mount(&server)
-                .await;
-        }
+        Mock::given(method("GET"))
+            .and(path("/v1/playlists/mix"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(playlist_response()))
+            .expect(loads)
+            .mount(&server)
+            .await;
         server
     }
 
