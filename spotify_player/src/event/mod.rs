@@ -233,11 +233,7 @@ pub fn handle_action_in_context(
                 Ok(true)
             }
             Action::ToggleLiked => {
-                if data.user_data.is_liked_track(&track) {
-                    client_pub.send(ClientRequest::DeleteFromLibrary(ItemId::Track(track.id)))?;
-                } else {
-                    client_pub.send(ClientRequest::AddToLibrary(Item::Track(track)))?;
-                }
+                client_pub.send(ClientRequest::ToggleLiked(track))?;
                 ui.popup = None;
                 Ok(true)
             }

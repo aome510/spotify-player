@@ -12,7 +12,8 @@ use tokio::{
 use tracing::{Instrument, Span};
 
 use super::{
-    handlers, AppClient, ClientRequest, ClientResponse, LibraryCollection, PlaylistChange,
+    handlers, AppClient, ClientRequest, ClientResponse, LibraryCollection, MutationKey,
+    PlaylistChange,
 };
 use crate::state::{
     store_data_into_file_cache, Context, ContextId, ContextPageType, FileCacheKey, Item, ItemId,
@@ -67,6 +68,11 @@ struct CompletedRequest {
     span: Span,
 }
 
+struct MutationQueue {
+    key: MutationKey,
+    pending: VecDeque<ClientRequest>,
+}
+
 #[derive(PartialEq, Eq)]
 enum LikedRefresh {
     None,
@@ -83,6 +89,8 @@ pub struct RequestDispatcher<'a> {
     contexts: HashMap<String, Id>,
     liked_refresh: LikedRefresh,
     library_reads: HashMap<LibraryCollection, AbortHandle>,
+    // Key by the active task so even a failed or cancelled write identifies its queue.
+    mutations: HashMap<Id, MutationQueue>,
     queue_refresh: Option<Id>,
     playback: PlaybackTask,
     commands: VecDeque<ClientRequest>,
@@ -98,6 +106,7 @@ impl<'a> RequestDispatcher<'a> {
             contexts: HashMap::new(),
             liked_refresh: LikedRefresh::None,
             library_reads: HashMap::new(),
+            mutations: HashMap::new(),
             queue_refresh: None,
             playback: PlaybackTask::Idle,
             commands: VecDeque::new(),
@@ -219,7 +228,36 @@ impl<'a> RequestDispatcher<'a> {
         true
     }
 
+    fn start_mutation(&mut self, request: ClientRequest, queue: MutationQueue) {
+        let request = match request {
+            ClientRequest::ToggleLiked(track) => {
+                if self.state.data.read().user_data.is_liked_track(&track) {
+                    ClientRequest::DeleteFromLibrary(ItemId::Track(track.id))
+                } else {
+                    ClientRequest::AddToLibrary(Item::Track(track))
+                }
+            }
+            other => other,
+        };
+        let task = self.spawn_request(request);
+        self.mutations.insert(task.id(), queue);
+    }
+
     fn dispatch(&mut self, request: ClientRequest) {
+        if let Some(key) = request.mutation_key() {
+            if let Some(queue) = self.mutations.values_mut().find(|q| q.key == key) {
+                queue.pending.push_back(request);
+            } else {
+                self.start_mutation(
+                    request,
+                    MutationQueue {
+                        key,
+                        pending: VecDeque::new(),
+                    },
+                );
+            }
+            return;
+        }
         let data = &self.state.data;
         match &request {
             ClientRequest::Player(_)
@@ -337,6 +375,12 @@ impl<'a> RequestDispatcher<'a> {
             self.queue_refresh = None;
         }
         let result = response.and_then(|response| self.apply(id, response));
+        // Publish before resolving the next toggle. Drain accepted edits even on error or shutdown.
+        if let Some(mut queue) = self.mutations.remove(&id) {
+            if let Some(next) = queue.pending.pop_front() {
+                self.start_mutation(next, queue);
+            }
+        }
         match self.playback {
             PlaybackTask::Writing(owner) if owner == id => {
                 self.schedule_refresh(Refresh::Background);
@@ -585,9 +629,10 @@ mod tests {
     use super::*;
     use crate::client::tests::{
         expect_get, expect_request, expect_status, local_playback, mock_app, playlist_response,
+        sample_track,
     };
     use crate::client::PlayerRequest;
-    use crate::state::{AlbumId, PlaylistId, TrackId};
+    use crate::state::{AlbumId, PlayableId, PlaylistId, TrackId};
     use wiremock::{
         matchers::{method, path},
         Mock, MockServer, ResponseTemplate,
@@ -1176,6 +1221,159 @@ mod tests {
         state.data.write().caches.context.remove(&id.uri());
         dispatcher.apply(old, result.unwrap()).unwrap();
         assert!(!state.data.read().caches.context.contains_key(&id.uri()));
+    }
+
+    #[tokio::test]
+    async fn stalled_save_blocks_only_the_same_item_until_cancelled() {
+        let server = playlist_server(1).await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        state.player.write().apply_playback(Some(local_playback()));
+        let track = sample_track("same");
+        let stalled = Mock::given(method("GET"))
+            .and(path("/v1/me/library/contains"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        expect_status(&server, "PUT", "/v1/me/player/pause", 204).await;
+        expect_status(&server, "DELETE", "/v1/me/library", 204).await;
+        dispatcher.dispatch(ClientRequest::AddToLibrary(Item::Track(track.clone())));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stalled.wait_until_satisfied().await;
+            dispatcher.dispatch(ClientRequest::DeleteFromLibrary(ItemId::Track(track.id)));
+            dispatcher.dispatch(ClientRequest::DeleteFromLibrary(ItemId::Album(
+                AlbumId::from_id("same").unwrap(),
+            )));
+            dispatcher.dispatch(ClientRequest::GetContext(ContextId::Playlist(
+                PlaylistId::from_id("mix").unwrap(),
+            )));
+            dispatcher.dispatch(ClientRequest::Player(PlayerRequest::ResumePause));
+            for _ in 0..3 {
+                dispatcher.complete_next().await.unwrap();
+            }
+        })
+        .await
+        .expect("unrelated requests should not wait for the save");
+        assert_eq!(dispatcher.tasks.len(), 1);
+        let requests = server.received_requests().await.unwrap();
+        let delete = requests.iter().find(|r| r.method == "DELETE").unwrap();
+        assert_eq!(
+            delete.url.query_pairs().next().unwrap().1,
+            "spotify:album:same"
+        );
+
+        expect_status(&server, "DELETE", "/v1/me/library", 204).await;
+        dispatcher.tasks.abort_all();
+        assert!(dispatcher.complete_next().await.is_err());
+        dispatcher.complete_next().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.last().unwrap().url.query_pairs().next().unwrap().1,
+            "spotify:track:same"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_toggles_use_only_successfully_published_edits() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let track = sample_track("toggle");
+        let liked = || state.data.read().user_data.is_liked_track(&track);
+        for status in [403, 204] {
+            expect_get(&server, "/v1/me/library/contains", [false]).await;
+            expect_status(&server, "PUT", "/v1/me/library", status).await;
+        }
+        expect_status(&server, "DELETE", "/v1/me/library", 204).await;
+        for _ in 0..3 {
+            dispatcher.dispatch(ClientRequest::ToggleLiked(track.clone()));
+        }
+        assert!(dispatcher.complete_next().await.is_err());
+        assert!(!liked());
+        dispatcher.complete_next().await.unwrap();
+        assert!(liked());
+        dispatcher.complete_next().await.unwrap();
+        assert!(!liked());
+    }
+
+    #[tokio::test]
+    async fn playlist_edit_waits_only_for_its_own_contents() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let mix = PlaylistId::from_id("mix").unwrap();
+        let remove =
+            |id| ClientRequest::DeleteTrackFromPlaylist(id, TrackId::from_id("t").unwrap());
+        let success =
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"snapshot_id": "new"}));
+        for playlist in ["mix", "other", "mix", "mix"] {
+            expect_request(
+                &server,
+                "DELETE",
+                &format!("/v1/playlists/{playlist}/items"),
+                success.clone(),
+            )
+            .await;
+        }
+        expect_status(&server, "DELETE", "/v1/me/library", 204).await;
+        dispatcher.dispatch(remove(mix.clone()));
+        let (old, result) = dispatcher.tasks.join_next_with_id().await.unwrap().unwrap();
+        dispatcher.dispatch(remove(mix.clone()));
+        dispatcher.dispatch(remove(mix.clone()));
+        dispatcher.dispatch(remove(PlaylistId::from_id("other").unwrap()));
+        dispatcher.dispatch(ClientRequest::DeleteFromLibrary(ItemId::Playlist(mix)));
+        dispatcher.complete_next().await.unwrap();
+        dispatcher.complete_next().await.unwrap();
+        assert!(dispatcher.tasks.is_empty());
+        dispatcher.finish(old, result).unwrap();
+        assert!(dispatcher
+            .finish(old, Err(anyhow::anyhow!("late failure")))
+            .is_err());
+        assert_eq!(dispatcher.tasks.len(), 1);
+        dispatcher.complete_next().await.unwrap();
+        dispatcher.complete_next().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn playlist_adds_stay_together_and_drain_after_partial_failure() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let mut dispatcher = RequestDispatcher::new(&client, &state);
+        let items = "/v1/playlists/mix/items";
+        let success =
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"snapshot_id": "new"}));
+        expect_request(
+            &server,
+            "DELETE",
+            items,
+            success.clone().set_delay(Duration::from_millis(50)),
+        )
+        .await;
+        expect_status(&server, "POST", items, 429).await;
+        expect_request(&server, "DELETE", items, success.clone()).await;
+        expect_request(&server, "POST", items, success.clone()).await;
+        expect_request(&server, "PUT", items, success).await;
+        let playlist = PlaylistId::from_id("mix").unwrap();
+        let add = ClientRequest::AddPlayableToPlaylist(
+            playlist.clone(),
+            PlayableId::Track(TrackId::from_id("track").unwrap()),
+        );
+        dispatcher.dispatch(add.clone());
+        dispatcher.dispatch(add);
+        dispatcher.dispatch(ClientRequest::ReorderPlaylistItems {
+            playlist_id: playlist,
+            insert_index: 1,
+            range_start: 0,
+            range_length: None,
+            snapshot_id: None,
+        });
+        let (tx, rx) = flume::unbounded();
+        drop(tx);
+        dispatcher.run(rx).await;
+        let requests = server.received_requests().await.unwrap();
+        let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, ["DELETE", "POST", "DELETE", "POST", "PUT"]);
     }
 
     #[tokio::test]

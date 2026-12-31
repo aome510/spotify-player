@@ -13,7 +13,8 @@ flowchart LR
     Startup["Startup"] --> Init --> D
     Streaming["librespot events"] -->|Notify| D
     D["RequestDispatcher (Tokio)"] -->|Ordered player commands| API["AppClient"]
-    D -->|Concurrent catalog and library work| API
+    D -->|Ordered edits per item or playlist| API
+    D -->|Concurrent reads| API
     API -->|ClientResponse via JoinSet| D
     D -->|Publish current results| State["Arc&lt;State&gt;"]
     State --> UI["ratatui render thread"]
@@ -46,6 +47,12 @@ flowchart TD
 - Manual, periodic, and end-of-track reads start immediately when idle; otherwise they share pending work. Consume `playback_changed` only when idle: streaming events (including volume changes) during a delay or read retain one follow-up without moving the first deadline.
 - Queue page requests and watcher polls share one in-flight queue read, independent of the playback FIFO. Release it on success, error, or cancellation.
 - Spotify's playback API is eventually consistent. The one-second delay reduces stale reads but cannot guarantee freshness. Accept the returned snapshot even if it differs from local state. A failed required read clears playback before queued commands resume.
+
+## Library and playlist edits
+
+The dispatcher runs one edit at a time per library item (type and ID) or playlist contents (playlist ID). Following a playlist and editing its contents are independent. Queue conflicts in receive order before spawning tasks. Resolve `ToggleLiked` from local membership when its turn starts, after publishing the preceding result. A save includes its membership check; a playlist add includes removing existing occurrences and adding the item back.
+
+Each active task ID owns its pending edits. On completion, including failure or cancellation, advance only that task's queue. Drain accepted edits on channel close. Reads, playback and unrelated edits remain independent. This orders dispatcher requests, not direct CLI writes, and does not revalidate playlist positions.
 
 ## Library reads
 

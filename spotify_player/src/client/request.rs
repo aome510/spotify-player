@@ -1,7 +1,9 @@
 use anyhow::Result;
+use rspotify::model::LibraryId;
 
 use crate::state::{
-    AlbumId, Category, ContextId, Item, ItemId, PlayableId, Playback, PlaylistId, TrackId, UserId,
+    AlbumId, Category, ContextId, Item, ItemId, PlayableId, Playback, PlaylistId, Track, TrackId,
+    UserId,
 };
 
 #[derive(Clone, Debug)]
@@ -55,6 +57,7 @@ pub enum ClientRequest {
     },
     AddToLibrary(Item),
     DeleteFromLibrary(ItemId),
+    ToggleLiked(Track),
     Player(PlayerRequest),
     Connect {
         device_id: String,
@@ -73,4 +76,26 @@ pub enum ClientRequest {
         collab: bool,
         desc: String,
     },
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum MutationKey {
+    Membership(LibraryId<'static>),
+    PlaylistContents(PlaylistId<'static>),
+}
+
+impl ClientRequest {
+    pub(super) fn mutation_key(&self) -> Option<MutationKey> {
+        Some(match self {
+            Self::AddToLibrary(item) => MutationKey::Membership(item.library_id().into_static()),
+            Self::DeleteFromLibrary(id) => MutationKey::Membership(id.library_id().into_static()),
+            Self::ToggleLiked(track) => MutationKey::Membership(LibraryId::Track(track.id.clone())),
+            Self::AddPlayableToPlaylist(id, _)
+            | Self::DeleteTrackFromPlaylist(id, _)
+            | Self::ReorderPlaylistItems {
+                playlist_id: id, ..
+            } => MutationKey::PlaylistContents(id.clone()),
+            _ => return None,
+        })
+    }
 }
