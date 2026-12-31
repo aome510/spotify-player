@@ -18,6 +18,7 @@ use ratatui::{
     },
     Frame,
 };
+use std::time::Duration;
 
 #[cfg(feature = "image")]
 use crate::state::ImageRenderInfo;
@@ -34,11 +35,17 @@ pub mod single_line_input;
 pub mod streaming;
 pub mod utils;
 
+/// How long after the last terminal event the UI keeps redrawing at the configured rate.
+/// Covers the delayed playback and catalog updates that follow a command.
+const IDLE_AFTER: Duration = Duration::from_secs(5);
+
+/// Interval between redraws when the UI is idle
+const IDLE_REFRESH_DURATION: Duration = Duration::from_millis(250);
+
 /// Run the application UI
 pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
-    let ui_refresh_duration = std::time::Duration::from_millis(
-        config::get_config().app_config.app_refresh_duration_in_ms,
-    );
+    let ui_refresh_duration =
+        Duration::from_millis(config::get_config().app_config.app_refresh_duration_in_ms);
     let mut last_terminal_size = None;
 
     loop {
@@ -72,7 +79,36 @@ pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
         }
 
         std::thread::sleep(ui_refresh_duration);
+
+        let mut ui = state.ui.lock();
+        if is_idle(state, &ui) {
+            // a terminal event ends the wait early, so input is still handled at the configured rate
+            state.terminal_event.wait_for(
+                &mut ui,
+                IDLE_REFRESH_DURATION.saturating_sub(ui_refresh_duration),
+            );
+        }
     }
+}
+
+/// Whether the UI can be redrawn less often: no recent terminal event and nothing on the screen
+/// that has to be updated several times a second
+fn is_idle(state: &SharedState, ui: &UIStateGuard) -> bool {
+    #[cfg(feature = "streaming")]
+    if state.is_local_streaming_active() {
+        // the audio visualization is running
+        return false;
+    }
+
+    let player = state.player.read();
+    // synced lyrics follow the playback progress
+    let lyrics_playing = matches!(ui.current_page(), PageState::Lyrics { .. })
+        && player.playback.as_ref().is_some_and(|p| p.is_playing);
+
+    ui.last_terminal_event_at.elapsed() >= IDLE_AFTER
+        && !lyrics_playing
+        // the loading indicator is shown until the first playback fetch
+        && player.playback_last_updated_time.is_some()
 }
 
 fn draw_synchronized<W, F>(
@@ -258,5 +294,64 @@ mod tests {
             .find("\x1b[?2026l")
             .expect("EndSynchronizedUpdate marker");
         assert!(begin_idx < content_idx && content_idx < end_idx);
+    }
+
+    fn idle_state() -> SharedState {
+        config::init_test_config();
+        let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+        state.player.write().apply_playback(None);
+        state.ui.lock().last_terminal_event_at -= IDLE_AFTER;
+        state
+    }
+
+    #[test]
+    fn ui_is_idle_only_without_input_and_animations() {
+        let state = idle_state();
+        assert!(is_idle(&state, &state.ui.lock()));
+
+        state.ui.lock().new_page(PageState::Lyrics {
+            track_uri: String::new(),
+            track: String::new(),
+            artists: String::new(),
+            scroll_offset: 0,
+            scrolled_at: None,
+        });
+        assert!(is_idle(&state, &state.ui.lock()), "lyrics, not playing");
+        let playback = crate::client::tests::local_playback();
+        state.player.write().apply_playback(Some(playback));
+        assert!(!is_idle(&state, &state.ui.lock()), "lyrics, playing");
+        state.ui.lock().history.pop();
+        assert!(is_idle(&state, &state.ui.lock()), "library, playing");
+
+        #[cfg(feature = "streaming")]
+        {
+            let bands = streaming::SharedVisBands::default();
+            bands.lock().is_active = true;
+            *state.vis_bands.lock() = Some(bands);
+            assert!(!is_idle(&state, &state.ui.lock()), "audio visualization");
+            *state.vis_bands.lock() = None;
+            assert!(is_idle(&state, &state.ui.lock()));
+        }
+
+        state.player.write().playback_last_updated_time = None;
+        assert!(!is_idle(&state, &state.ui.lock()), "loading indicator");
+    }
+
+    #[test]
+    fn terminal_event_wakes_the_idle_ui() {
+        let state = idle_state();
+        let mut ui = state.ui.lock();
+        let handler = std::thread::spawn({
+            let state = state.clone();
+            // blocked on the `ui` lock until the wait below releases it
+            move || state.on_terminal_event()
+        });
+        let wait = state
+            .terminal_event
+            .wait_for(&mut ui, Duration::from_secs(60));
+        assert!(!wait.timed_out());
+        assert!(!is_idle(&state, &ui));
+        drop(ui);
+        handler.join().unwrap();
     }
 }
