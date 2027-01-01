@@ -569,6 +569,12 @@ When entering the search page, focus is on the search input. Enter text, use `ba
 
 To move focus from the search input to other windows (track results, album results, etc.), use `FocusNextWindow` or `FocusPreviousWindow`.
 
+### Pasting text
+
+On Unix (including macOS), use your terminal's paste shortcut in the search input, search and playlist filters, or playlist name and description fields.
+
+If your terminal supports bracketed paste, line breaks and tabs become spaces. Pasting won't submit a form or run a shortcut, and pastes outside text fields are ignored.
+
 ## Configurations
 
 By default, configuration files are located in `$HOME/.config/spotify-player`. Change this with `-c <FOLDER_PATH>` or `--config-folder <FOLDER_PATH>`.
