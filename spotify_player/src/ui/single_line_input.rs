@@ -12,7 +12,8 @@ use crate::key::Key;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LineInput {
     line: String,
-    // Byte offset at a grapheme boundary, including the end of the line.
+    // UTF-8 insertion point. A sequence of Char events can temporarily
+    // join the inserted text to the next grapheme.
     cursor: usize,
 }
 
@@ -40,13 +41,14 @@ impl LineInput {
         self.line.len()..self.line.len()
     }
 
-    // Inserting a joiner or deleting a separator can merge adjacent graphemes.
-    fn place_after_edit(&mut self, offset: usize) {
-        self.cursor = if offset == 0 || offset == self.line.len() {
-            offset
+    // Draw and move at grapheme boundaries without moving the insertion point
+    // past existing text between consecutive Char events.
+    fn caret(&self) -> usize {
+        if self.cursor == 0 || self.cursor == self.line.len() {
+            self.cursor
         } else {
-            self.grapheme_at(offset - 1).end
-        };
+            self.grapheme_at(self.cursor - 1).end
+        }
     }
 
     pub fn input(&mut self, key: &Key) -> Option<InputEffect> {
@@ -54,16 +56,18 @@ impl LineInput {
             // Ratatui skips control characters when segmenting a span.
             Key::None(KeyCode::Char(c)) if !c.is_control() => {
                 self.line.insert(self.cursor, *c);
-                self.place_after_edit(self.cursor + c.len_utf8());
+                self.cursor += c.len_utf8();
                 Some(InputEffect::TextChanged)
             }
             Key::None(KeyCode::Backspace | KeyCode::Left) if self.cursor == 0 => {
                 Some(InputEffect::Ack)
             }
             Key::None(KeyCode::Backspace) => {
-                let start = self.grapheme_at(self.cursor - 1).start;
-                self.line.replace_range(start..self.cursor, "");
-                self.place_after_edit(start);
+                let previous = self.grapheme_at(self.cursor - 1);
+                self.cursor = previous.start;
+                self.line.replace_range(previous, "");
+                // Removing a separator can join the graphemes on either side.
+                self.cursor = self.caret();
                 Some(InputEffect::TextChanged)
             }
             Key::None(KeyCode::Left) => {
@@ -71,6 +75,7 @@ impl LineInput {
                 Some(InputEffect::CursorMoved)
             }
             Key::None(KeyCode::Right) => {
+                self.cursor = self.caret();
                 if self.cursor == self.line.len() {
                     return Some(InputEffect::Ack);
                 }
@@ -84,7 +89,7 @@ impl LineInput {
     pub fn widget(&self, is_active: bool) -> impl Widget + '_ {
         InputWidget {
             line: &self.line,
-            cursor: is_active.then(|| self.grapheme_at(self.cursor)),
+            cursor: is_active.then(|| self.grapheme_at(self.caret())),
         }
     }
 
@@ -188,11 +193,47 @@ mod tests {
     }
 
     #[test]
+    fn insert_flag_before_another_flag() {
+        let mut input = LineInput::default();
+        type_text(&mut input, "🇺🇸");
+        input.input(&Key::None(KeyCode::Left));
+        type_text(&mut input, "🇨");
+        let _ = render(&input, 6, true);
+        type_text(&mut input, "🇦");
+        assert_eq!(input.get_text(), "🇨🇦🇺🇸");
+        input.input(&Key::None(KeyCode::Backspace));
+        assert_eq!(input.get_text(), "🇺🇸");
+    }
+
+    #[test]
+    fn insert_joined_emoji_before_another_emoji() {
+        let mut input = LineInput::default();
+        type_text(&mut input, "😀");
+        input.input(&Key::None(KeyCode::Left));
+        type_text(&mut input, "👩\u{200d}");
+        let _ = render(&input, 6, true);
+        type_text(&mut input, "💻");
+        assert_eq!(input.get_text(), "👩‍💻😀");
+        input.input(&Key::None(KeyCode::Left));
+        input.input(&Key::None(KeyCode::Right));
+        input.input(&Key::None(KeyCode::Backspace));
+        assert_eq!(input.get_text(), "😀");
+    }
+
+    #[test]
     fn edits_that_join_graphemes_keep_the_cursor_after_the_emoji() {
         let mut input = LineInput::default();
         type_text(&mut input, "👩💻");
         input.input(&Key::None(KeyCode::Left));
-        type_text(&mut input, "\u{200d}!");
+        type_text(&mut input, "\u{200d}");
+        assert!(render(&input, 4, true)[(2, 0)]
+            .modifier
+            .contains(Modifier::REVERSED));
+        let mut erased = input.clone();
+        erased.input(&Key::None(KeyCode::Backspace));
+        assert!(erased.is_empty());
+        input.input(&Key::None(KeyCode::Right));
+        type_text(&mut input, "!");
         assert_eq!(input.get_text(), "👩‍💻!");
 
         let mut input = LineInput::default();
