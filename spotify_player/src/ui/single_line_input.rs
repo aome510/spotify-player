@@ -34,6 +34,11 @@ impl LineInput {
         }
     }
 
+    pub fn insert_text(&mut self, text: &str) {
+        self.line.splice(self.cursor..self.cursor, text.chars());
+        self.cursor += text.chars().count();
+    }
+
     pub fn input(&mut self, key: &Key) -> Option<InputEffect> {
         match key {
             Key::None(c) => match c {

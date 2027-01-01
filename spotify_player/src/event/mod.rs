@@ -12,8 +12,8 @@ use crate::{
         ContextPageUIState, DataReadGuard, Focusable, Id, Item, ItemId, LibraryFocusState,
         LibraryPageUIState, PageState, PageType, PlayableId, Playback, PlaylistCreateCurrentField,
         PlaylistFolderItem, PlaylistId, PlaylistPopupAction, PopupState, SearchFocusState,
-        SearchPageUIState, SharedState, ShowId, Track, TrackId, TrackOrder, TracksId, UIStateGuard,
-        USER_LIKED_TRACKS_ID, USER_RECENTLY_PLAYED_TRACKS_ID, USER_TOP_TRACKS_ID,
+        SearchPageUIState, SharedState, ShowId, Track, TrackId, TrackOrder, TracksId, UIState,
+        UIStateGuard, USER_LIKED_TRACKS_ID, USER_RECENTLY_PLAYED_TRACKS_ID, USER_TOP_TRACKS_ID,
     },
     ui::{single_line_input::LineInput, Orientation},
     utils::parse_uri,
@@ -21,7 +21,7 @@ use crate::{
 
 use crate::utils::map_join;
 use anyhow::{Context as _, Result};
-use crossterm::event::KeyCode;
+use crossterm::event::{Event, KeyCode};
 
 use clipboard::{execute_copy_command, get_clipboard_content};
 use ratatui::widgets::ListState;
@@ -34,14 +34,23 @@ mod window;
 /// Start a terminal event handler (key pressed, mouse clicked, etc)
 pub fn start_event_handler(state: &SharedState, client_pub: &flume::Sender<ClientRequest>) {
     while let Ok(event) = crossterm::event::read() {
-        let _enter = tracing::info_span!("terminal_event", event = ?event).entered();
+        let _enter = if let Event::Paste(_) = event {
+            tracing::info_span!("terminal_event", event = "Paste")
+        } else {
+            tracing::info_span!("terminal_event", event = ?event)
+        }
+        .entered();
         if let Err(err) = match event {
-            crossterm::event::Event::Mouse(event) => handle_mouse_event(event, client_pub, state),
-            crossterm::event::Event::Resize(columns, rows) => {
+            Event::Paste(text) => {
+                handle_paste(&mut state.ui.lock(), &text);
+                Ok(())
+            }
+            Event::Mouse(event) => handle_mouse_event(event, client_pub, state),
+            Event::Resize(columns, rows) => {
                 state.ui.lock().orientation = Orientation::from_size(columns, rows);
                 Ok(())
             }
-            crossterm::event::Event::Key(event) => {
+            Event::Key(event) => {
                 if event.kind == crossterm::event::KeyEventKind::Press {
                     // only handle key press event to avoid handling a key event multiple times
                     // context:
@@ -58,6 +67,49 @@ pub fn start_event_handler(state: &SharedState, client_pub: &flume::Sender<Clien
         }
         state.on_terminal_event();
     }
+}
+
+fn handle_paste(ui: &mut UIState, text: &str) {
+    let mut text = text.replace("\r\n", "\n").replace(
+        [
+            '\r', '\n', '\t', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ],
+        " ",
+    );
+    text.retain(|c| !c.is_control());
+    if text.is_empty() {
+        return;
+    }
+
+    match &mut ui.popup {
+        Some(PopupState::Search { query }) => {
+            query.push_str(&text);
+            ui.current_page_mut().select(0);
+        }
+        Some(PopupState::UserPlaylistList(action, list)) => {
+            popup::playlist_search_query_mut(action).push_str(&text);
+            list.select(Some(0));
+        }
+        Some(PopupState::PlaylistCreate {
+            name,
+            desc,
+            current_field,
+        }) => match current_field {
+            PlaylistCreateCurrentField::Name => name.insert_text(&text),
+            PlaylistCreateCurrentField::Desc => desc.insert_text(&text),
+        },
+        Some(_) => return,
+        None => match ui.current_page_mut() {
+            PageState::Search {
+                state, line_input, ..
+            } if state.focus == SearchFocusState::Input => {
+                line_input.insert_text(&text);
+            }
+            _ => return,
+        },
+    }
+    ui.input_key_sequence.keys.clear();
+    ui.count_prefix = None;
 }
 
 // Handle a terminal mouse event
@@ -876,6 +928,95 @@ fn handle_global_command(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn paste_inserts_unicode_at_the_search_cursor_without_submitting() {
+    config::init_test_config();
+    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+    let (tx, rx) = flume::unbounded();
+    state.ui.lock().new_page(PageState::Search {
+        line_input: LineInput::default(),
+        current_query: String::new(),
+        state: SearchPageUIState::new(),
+    });
+    for key in [KeyCode::Char('a'), KeyCode::Char('😀'), KeyCode::Left] {
+        handle_key_event(key.into(), &tx, &state).unwrap();
+    }
+    handle_paste(&mut state.ui.lock(), "👩‍💻\r\nq\t한\n\x1b");
+    assert!(rx.is_empty());
+    handle_key_event(KeyCode::Char('!').into(), &tx, &state).unwrap();
+    handle_key_event(KeyCode::Enter.into(), &tx, &state).unwrap();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ClientRequest::Search(query) if query == "a👩‍💻 q 한 !😀"
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn paste_respects_playlist_field_focus_and_popup_precedence() {
+    config::init_test_config();
+    let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+    let (tx, rx) = flume::unbounded();
+    {
+        let mut ui = state.ui.lock();
+        ui.new_page(PageState::Search {
+            line_input: LineInput::default(),
+            current_query: String::new(),
+            state: SearchPageUIState::new(),
+        });
+        ui.popup = Some(PopupState::DeviceList(ListState::default()));
+        handle_paste(&mut ui, "q");
+        ui.popup = Some(PopupState::PlaylistCreate {
+            name: LineInput::default(),
+            desc: LineInput::default(),
+            current_field: PlaylistCreateCurrentField::Name,
+        });
+        handle_paste(&mut ui, "New\tMix");
+    }
+    handle_key_event(KeyCode::Tab.into(), &tx, &state).unwrap();
+    handle_paste(&mut state.ui.lock(), "Day\rNight");
+    handle_key_event(KeyCode::Enter.into(), &tx, &state).unwrap();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ClientRequest::CreatePlaylist { playlist_name, desc, .. }
+            if playlist_name == "New Mix" && desc == "Day Night"
+    ));
+    let mut ui = state.ui.lock();
+    ui.current_page_mut().next();
+    handle_paste(&mut ui, "q");
+    assert!(
+        matches!(ui.current_page(), PageState::Search { line_input, .. } if line_input.is_empty())
+    );
+    assert!(ui.is_running);
+}
+
+#[cfg(test)]
+#[test]
+fn paste_appends_to_filters_and_resets_selection() {
+    let mut ui = UIState::default();
+    ui.new_search_popup();
+    handle_paste(&mut ui, "a");
+    ui.current_page_mut().select(3);
+    handle_paste(&mut ui, "b");
+    assert!(matches!(&ui.popup, Some(PopupState::Search { query }) if query == "ab"));
+    assert_eq!(ui.current_page_mut().selected(), Some(0));
+
+    ui.popup = Some(PopupState::UserPlaylistList(
+        PlaylistPopupAction::Browse {
+            folder_id: 0,
+            search_query: "mix".into(),
+        },
+        ListState::default().with_selected(Some(2)),
+    ));
+    handle_paste(&mut ui, "\0");
+    assert_eq!(ui.popup.as_ref().unwrap().list_selected(), Some(2));
+    handle_paste(&mut ui, " 42");
+    assert!(matches!(&ui.popup, Some(PopupState::UserPlaylistList(
+        PlaylistPopupAction::Browse { search_query, .. }, list
+    )) if search_query == "mix 42" && list.selected() == Some(0)));
 }
 
 #[cfg(test)]

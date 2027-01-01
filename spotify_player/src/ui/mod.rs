@@ -143,6 +143,14 @@ pub fn init_terminal() -> Result<Terminal> {
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = ratatui::Terminal::new(backend)?;
     terminal.clear()?;
+    // Only Crossterm's Unix input backend decodes bracketed paste.
+    #[cfg(unix)]
+    if let Err(err) = crossterm::execute!(
+        terminal.backend_mut(),
+        crossterm::event::EnableBracketedPaste
+    ) {
+        tracing::warn!("Failed to enable bracketed paste: {err:#}");
+    }
     Ok(terminal)
 }
 
@@ -182,6 +190,13 @@ fn is_iterm2() -> bool {
 
 /// Clean up UI resources before quitting the application
 fn clean_up(mut terminal: Terminal) -> Result<()> {
+    #[cfg(unix)]
+    if let Err(err) = crossterm::execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableBracketedPaste
+    ) {
+        tracing::warn!("Failed to disable bracketed paste: {err:#}");
+    }
     crossterm::terminal::disable_raw_mode()?;
     crossterm::execute!(
         terminal.backend_mut(),

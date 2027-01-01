@@ -590,6 +590,14 @@ pub fn handle_item_action(
     }
 }
 
+pub(super) fn playlist_search_query_mut(action: &mut PlaylistPopupAction) -> &mut String {
+    match action {
+        PlaylistPopupAction::AddTrack { search_query, .. }
+        | PlaylistPopupAction::AddEpisode { search_query, .. }
+        | PlaylistPopupAction::Browse { search_query, .. } => search_query,
+    }
+}
+
 /// Handle key sequence for playlist search popup (AddTrack/AddEpisode)
 fn handle_key_sequence_for_playlist_search_popup(
     key_sequence: &KeySequence,
@@ -600,11 +608,7 @@ fn handle_key_sequence_for_playlist_search_popup(
         return false;
     };
 
-    let search_query = match action {
-        PlaylistPopupAction::AddTrack { search_query, .. }
-        | PlaylistPopupAction::AddEpisode { search_query, .. }
-        | PlaylistPopupAction::Browse { search_query, .. } => search_query,
-    };
+    let search_query = playlist_search_query_mut(action);
 
     if key_sequence.keys.len() == 1 {
         if let Key::None(c) = key_sequence.keys[0] {
