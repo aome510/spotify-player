@@ -562,7 +562,9 @@ Actions can also be bound to shortcuts. To add new shortcuts, see the [actions s
 
 ### Search Page
 
-When entering the search page, focus is on the search input. Enter text, use `backspace` to delete, and `enter` to search.
+The search input has focus when you open the page. Type a query and press `enter` to search.
+
+In the search and playlist creation fields, `left`, `right`, and `backspace` move or delete one character at a time, including combined emoji. Long lines scroll to keep the cursor visible.
 
 To move focus from the search input to other windows (track results, album results, etc.), use `FocusNextWindow` or `FocusPreviousWindow`.
 
