@@ -513,6 +513,7 @@ List of supported commands:
 | `SortTrackByDuration`           | sort the track table (if any) by track's duration                                                   | `s d`              |
 | `SortLibraryAlphabetically`     | sort the library alphabetically                                                                     | `s l a`            |
 | `SortLibraryByRecent`           | sort the library (playlists and albums) by recently added items                                     | `s l r`            |
+| `SortLibraryByDefault`          | sort the library by the default order                                                               | `s l d`            |
 | `ReverseTrackOrder`             | reverse the order of the track table (if any)                                                       | `s r`              |
 | `MovePlaylistItemUp`            | move playlist item up one position                                                                  | `C-k`              |
 | `MovePlaylistItemDown`          | move playlist item down one position                                                                | `C-j`              |

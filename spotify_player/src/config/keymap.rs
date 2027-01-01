@@ -317,6 +317,10 @@ impl Default for KeymapConfig {
                     command: Command::SortLibraryByRecent,
                 },
                 Keymap {
+                    key_sequence: "s l d".into(),
+                    command: Command::SortLibraryByDefault,
+                },
+                Keymap {
                     key_sequence: "C-k".into(),
                     command: Command::MovePlaylistItemUp,
                 },

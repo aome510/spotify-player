@@ -156,6 +156,16 @@ fn handle_command_for_library_page(
             .sort_by_key(|a| std::cmp::Reverse(a.added_at));
     }
 
+    if command == Command::SortLibraryByDefault {
+        // Reloading from Spotify restores the API's default library order.
+        client_pub.send(ClientRequest::GetLibrary(LibraryCollection::Playlists))?;
+        client_pub.send(ClientRequest::GetLibrary(LibraryCollection::SavedAlbums))?;
+        client_pub.send(ClientRequest::GetLibrary(
+            LibraryCollection::FollowedArtists,
+        ))?;
+        return Ok(true);
+    }
+
     match focus_state {
         LibraryFocusState::Playlists => {
             let data = state.data.read();
@@ -659,5 +669,38 @@ pub fn handle_navigation_command(
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_library_by_default_reloads_library_collections() {
+        config::init_test_config();
+        let state = std::sync::Arc::new(crate::state::State::new(false, std::sync::Arc::default()));
+        let (tx, rx) = flume::unbounded();
+        let mut ui = state.ui.lock();
+
+        let handled =
+            handle_command_for_library_page(Command::SortLibraryByDefault, &tx, &mut ui, &state)
+                .expect("library handler");
+        assert!(handled);
+
+        let requests: Vec<_> = rx.try_iter().collect();
+        assert_eq!(requests.len(), 3);
+        assert!(matches!(
+            requests[0],
+            ClientRequest::GetLibrary(LibraryCollection::Playlists)
+        ));
+        assert!(matches!(
+            requests[1],
+            ClientRequest::GetLibrary(LibraryCollection::SavedAlbums)
+        ));
+        assert!(matches!(
+            requests[2],
+            ClientRequest::GetLibrary(LibraryCollection::FollowedArtists)
+        ));
     }
 }

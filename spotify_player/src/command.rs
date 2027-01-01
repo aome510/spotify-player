@@ -85,6 +85,7 @@ pub enum Command {
 
     SortLibraryAlphabetically,
     SortLibraryByRecent,
+    SortLibraryByDefault,
 
     MovePlaylistItemUp,
     MovePlaylistItemDown,
@@ -371,6 +372,7 @@ impl Command {
             Self::SortLibraryByRecent => {
                 "sort the library (playlists and albums) by recently added items"
             }
+            Self::SortLibraryByDefault => "sort the library by the default order",
             Self::MovePlaylistItemUp => "move playlist item up one position",
             Self::MovePlaylistItemDown => "move playlist item down one position",
             Self::CreatePlaylist => "create a new playlist",
