@@ -150,7 +150,8 @@ fn try_connect_to_client(socket: &UdpSocket, configs: &config::Configs) -> Resul
     // send an empty buffer as a connection request to the client
     socket.send(&[])?;
     if let Err(err) = socket.recv(&mut [0; 1]) {
-        if let std::io::ErrorKind::ConnectionRefused = err.kind() {
+        // Windows reports ConnectionReset when no client is listening; Unix uses ConnectionRefused.
+        if is_no_running_client_error(&err) {
             // no running `spotify_player` instance found,
             // initialize a new client to handle the current CLI command
 
@@ -178,6 +179,14 @@ fn try_connect_to_client(socket: &UdpSocket, configs: &config::Configs) -> Resul
     }
 
     Ok(())
+}
+
+/// True when a UDP recv error means nothing is listening on the client port.
+fn is_no_running_client_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 pub fn handle_cli_subcommand(cmd: &str, args: &ArgMatches) -> Result<()> {
@@ -395,4 +404,48 @@ fn print_features() {
     print_feature!("jackaudio-backend");
     print_feature!("sdl-backend");
     print_feature!("gstreamer-backend");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_no_running_client_error;
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    #[test]
+    fn connection_refused_and_reset_count_as_no_running_client() {
+        assert!(is_no_running_client_error(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        )));
+        assert!(is_no_running_client_error(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )));
+        assert!(!is_no_running_client_error(&std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        )));
+    }
+
+    #[test]
+    fn closed_local_udp_port_counts_as_no_running_client() {
+        let probe = UdpSocket::bind("127.0.0.1:0").expect("bind probe socket");
+        let port = probe.local_addr().expect("probe local addr").port();
+        drop(probe);
+
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind client socket");
+        socket
+            .connect(("127.0.0.1", port))
+            .expect("connect to closed port");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        socket.send(&[]).expect("send connection request");
+
+        let err = socket
+            .recv(&mut [0; 1])
+            .expect_err("recv from a closed UDP port should fail");
+        assert!(
+            is_no_running_client_error(&err),
+            "closed UDP port error should count as no running client, got {err:?}"
+        );
+    }
 }
