@@ -310,7 +310,7 @@ impl Command {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme: "dracula".to_owned(),
+            theme: "default".to_owned(),
             // Use ncspot's client ID as a fallback for user-provided client ID
             //
             // Most of the time, using ncspot's client ID is better than user-provided one
@@ -639,6 +639,12 @@ mod tests {
 
         apply_config_override(&mut config, "load_liked_tracks_on_startup", "false").unwrap();
         assert!(!config.load_liked_tracks_on_startup);
+    }
+
+    #[test]
+    fn test_default_theme_is_built_in() {
+        let theme = AppConfig::default().theme;
+        assert!(ThemeConfig::default().find_theme(&theme).is_some());
     }
 
     #[test]
