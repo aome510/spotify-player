@@ -538,6 +538,8 @@ Spotify can still report the previous track, device, or settings after acknowled
 
 Not all actions are available for every Spotify item. To see available actions, use `ShowActionsOnCurrentTrack` or `ShowActionsOnSelectedItem`, then press enter to trigger the action. Some actions may not appear in the popup but can be bound to shortcuts.
 
+The TUI runs library edits for the same item in order. `ToggleLiked` uses the local liked status when its turn starts. Adds, removals and moves within one playlist also run in order, but moves still use the positions selected when you requested them. Edits to other items or playlists don't have to wait.
+
 List of available actions:
 
 - `GoToArtist`

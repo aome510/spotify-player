@@ -618,6 +618,9 @@ impl AppClient {
             }
             ClientRequest::AddToLibrary(item) => self.add_to_library(item).await?,
             ClientRequest::DeleteFromLibrary(id) => self.delete_from_library(id).await?,
+            ClientRequest::ToggleLiked(_) => {
+                anyhow::bail!("dispatcher did not resolve ToggleLiked")
+            }
             ClientRequest::GetCurrentUserQueue => {
                 Response::CurrentUserQueue(Box::new(self.current_user_queue().await?))
             }
@@ -1261,13 +1264,7 @@ impl AppClient {
     }
 
     async fn add_to_library(&self, item: Item) -> Result<ClientResponse> {
-        let id = match &item {
-            Item::Track(track) => LibraryId::Track(track.id.as_ref()),
-            Item::Album(album) => LibraryId::Album(album.id.as_ref()),
-            Item::Artist(artist) => LibraryId::Artist(artist.id.as_ref()),
-            Item::Playlist(playlist) => LibraryId::Playlist(playlist.id.as_ref()),
-            Item::Show(show) => LibraryId::Show(show.id.as_ref()),
-        };
+        let id = item.library_id();
         if self.is_in_library(id.as_ref()).await? {
             return Ok(ClientResponse::Done);
         }
@@ -1276,14 +1273,7 @@ impl AppClient {
     }
 
     async fn delete_from_library(&self, id: ItemId) -> Result<ClientResponse> {
-        let library_id = match &id {
-            ItemId::Track(id) => LibraryId::Track(id.as_ref()),
-            ItemId::Album(id) => LibraryId::Album(id.as_ref()),
-            ItemId::Artist(id) => LibraryId::Artist(id.as_ref()),
-            ItemId::Playlist(id) => LibraryId::Playlist(id.as_ref()),
-            ItemId::Show(id) => LibraryId::Show(id.as_ref()),
-        };
-        self.library_remove([library_id]).await?;
+        self.library_remove([id.library_id()]).await?;
         Ok(ClientResponse::DeletedFromLibrary(id))
     }
 
@@ -1939,7 +1929,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn sample_track(id: &'static str) -> Track {
+    pub(super) fn sample_track(id: &'static str) -> Track {
         Track {
             id: TrackId::from_id(id).unwrap(),
             name: id.to_string(),

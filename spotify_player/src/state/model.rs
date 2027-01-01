@@ -2,6 +2,7 @@ use crate::config;
 use crate::ui::utils::to_bidi_string;
 use crate::utils::map_join;
 use html_escape::decode_html_entities;
+use rspotify::model::LibraryId;
 pub use rspotify::model::{
     AlbumId, ArtistId, EpisodeId, Id, PlayableId, PlaylistId, ShowId, TrackId, UserId,
 };
@@ -111,6 +112,30 @@ pub enum ItemId {
     Artist(ArtistId<'static>),
     Playlist(PlaylistId<'static>),
     Show(ShowId<'static>),
+}
+
+impl Item {
+    pub fn library_id(&self) -> LibraryId<'_> {
+        match self {
+            Self::Track(track) => LibraryId::Track(track.id.as_ref()),
+            Self::Album(album) => LibraryId::Album(album.id.as_ref()),
+            Self::Artist(artist) => LibraryId::Artist(artist.id.as_ref()),
+            Self::Playlist(playlist) => LibraryId::Playlist(playlist.id.as_ref()),
+            Self::Show(show) => LibraryId::Show(show.id.as_ref()),
+        }
+    }
+}
+
+impl ItemId {
+    pub fn library_id(&self) -> LibraryId<'_> {
+        match self {
+            Self::Track(id) => LibraryId::Track(id.as_ref()),
+            Self::Album(id) => LibraryId::Album(id.as_ref()),
+            Self::Artist(id) => LibraryId::Artist(id.as_ref()),
+            Self::Playlist(id) => LibraryId::Playlist(id.as_ref()),
+            Self::Show(id) => LibraryId::Show(id.as_ref()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
