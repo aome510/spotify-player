@@ -475,7 +475,7 @@ List of supported commands:
 | `SelectPreviousOrScrollUp`      | select the previous item in a list/table or scroll up (supports vim-style count: 10k)               | `k`, `C-p`, `up`   |
 | `PageSelectNextOrScrollDown`    | select the next page item in a list/table or scroll a page down (supports vim-style count: 3C-f)    | `page_down`, `C-f` |
 | `PageSelectPreviousOrScrollUp`  | select the previous page item in a list/table or scroll a page up (supports vim-style count: 2C-b)  | `page_up`, `C-b`   |
-| `SelectFirstOrScrollToTop`      | select the first item in a list/table or scroll to the top                                          | `g g`, `home`      |
+| `SelectFirstOrScrollToTop`      | select the first item in a list/table or scroll to the top                                          | `g g`              |
 | `SelectLastOrScrollToBottom`    | select the last item in a list/table or scroll to the bottom                                        | `G`, `end`         |
 | `ChooseSelected`                | choose the selected item                                                                            | `enter`            |
 | `RefreshPlayback`               | manually refresh the current playback                                                               | `r`                |
@@ -513,7 +513,7 @@ List of supported commands:
 | `SortTrackByDuration`           | sort the track table (if any) by track's duration                                                   | `s d`              |
 | `SortLibraryAlphabetically`     | sort the library alphabetically                                                                     | `s l a`            |
 | `SortLibraryByRecent`           | sort the library (playlists and albums) by recently added items                                     | `s l r`            |
-| `ReverseOrder`                  | reverse the order of the track table (if any)                                                       | `s r`              |
+| `ReverseTrackOrder`             | reverse the order of the track table (if any)                                                       | `s r`              |
 | `MovePlaylistItemUp`            | move playlist item up one position                                                                  | `C-k`              |
 | `MovePlaylistItemDown`          | move playlist item down one position                                                                | `C-j`              |
 | `CreatePlaylist`                | create a new playlist                                                                               | `N`                |
@@ -543,6 +543,7 @@ List of available actions:
 - `GoToArtist`
 - `GoToAlbum`
 - `GoToRadio`
+- `GoToShow`
 - `AddToLibrary`
 - `AddToPlaylist`
 - `AddToQueue`
