@@ -19,6 +19,7 @@ use crate::config;
 #[cfg(feature = "streaming")]
 use crate::ui::streaming::SharedVisBands;
 
+use parking_lot::Condvar;
 pub use parking_lot::{Mutex, RwLock};
 
 /// Application's shared state
@@ -36,6 +37,8 @@ struct LocalDeviceState {
 /// Application's state
 pub struct State {
     pub ui: Mutex<UIState>,
+    /// Wakes the idle UI thread after a terminal event, used with the `ui` lock
+    pub terminal_event: Condvar,
     pub player: RwLock<PlayerState>,
     pub data: RwLock<AppData>,
 
@@ -70,6 +73,7 @@ impl State {
 
         Self {
             ui: Mutex::new(ui),
+            terminal_event: Condvar::new(),
             player: RwLock::new(PlayerState::default()),
             data: RwLock::new(app_data),
             is_daemon,
@@ -83,6 +87,12 @@ impl State {
 
             logs: log_buffer,
         }
+    }
+
+    /// Bring the UI back to its configured refresh rate after handling a terminal event.
+    pub fn on_terminal_event(&self) {
+        self.ui.lock().last_terminal_event_at = std::time::Instant::now();
+        self.terminal_event.notify_one();
     }
 
     #[cfg(feature = "streaming")]
