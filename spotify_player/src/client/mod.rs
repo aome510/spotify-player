@@ -1723,7 +1723,11 @@ impl AppClient {
 
         let path = cache_dir.map(|dir| {
             let key = URL_SAFE_NO_PAD.encode(Sha256::digest(url));
-            dir.join(format!("{key}.jpg"))
+            #[cfg(feature = "image")]
+            let ext = "png";
+            #[cfg(not(feature = "image"))]
+            let ext = "jpg";
+            dir.join(format!("{key}.{ext}"))
         });
         #[cfg(feature = "image")]
         let needs_image = !state.data.read().caches.images.contains_key(url);
@@ -1763,27 +1767,45 @@ impl AppClient {
         };
 
         #[cfg(feature = "image")]
-        let bytes = if needs_image {
-            let (image, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let image = image::load_from_memory(&bytes).context("decode playback cover")?;
-                #[cfg(feature = "pixelate")]
-                let image = {
-                    let mut image = image;
-                    Self::pixelate_image(&mut image);
-                    image
-                };
-                Ok((image, bytes))
-            })
-            .await??;
-            state
-                .data
-                .write()
-                .caches
-                .images
-                .insert(url.to_owned(), image, *TTL_CACHE_DURATION);
-            bytes
-        } else {
-            bytes
+        let bytes = {
+            const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+            // FreeDesktop notification daemons require PNG/SVG/XPM icons rather than JPEG.
+            let encode_png = path.is_some() && downloaded && !bytes.starts_with(PNG_SIGNATURE);
+            if needs_image || encode_png {
+                let (image, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let image = image::load_from_memory(&bytes).context("decode playback cover")?;
+                    // Encode before pixelating so on-disk notification icons stay unpixelated.
+                    let bytes = if encode_png {
+                        let mut png = std::io::Cursor::new(Vec::new());
+                        image
+                            .write_to(&mut png, image::ImageFormat::Png)
+                            .context("encode playback cover as PNG")?;
+                        png.into_inner()
+                    } else {
+                        bytes
+                    };
+                    #[cfg(feature = "pixelate")]
+                    let image = if needs_image {
+                        let mut image = image;
+                        Self::pixelate_image(&mut image);
+                        image
+                    } else {
+                        image
+                    };
+                    Ok((image, bytes))
+                })
+                .await??;
+                if needs_image {
+                    state.data.write().caches.images.insert(
+                        url.to_owned(),
+                        image,
+                        *TTL_CACHE_DURATION,
+                    );
+                }
+                bytes
+            } else {
+                bytes
+            }
         };
 
         if let Some(path) = &path {
@@ -2696,6 +2718,90 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none());
         }
+    }
+
+    #[cfg(feature = "image")]
+    #[tokio::test]
+    async fn jpeg_cover_is_cached_as_png() {
+        let server = MockServer::start().await;
+        let (client, state) = mock_app(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("{}/cover.jpg", server.uri());
+
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2,
+            2,
+            image::Rgb([10, 20, 30]),
+        ));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg_bytes = jpeg.into_inner();
+        assert_eq!(
+            image::guess_format(&jpeg_bytes).unwrap(),
+            image::ImageFormat::Jpeg
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/cover.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(jpeg_bytes))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let first = client
+            .load_cover(&state, &url, Some(dir.path()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.extension().and_then(|e| e.to_str()), Some("png"));
+        let saved = std::fs::read(&first).unwrap();
+        assert!(saved.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            image::guess_format(&saved).unwrap(),
+            image::ImageFormat::Png
+        );
+        #[cfg(feature = "notify")]
+        {
+            let item = local_playback().item.unwrap();
+            let n = AppClient::playback_notification(&item, Some(&first));
+            assert!(n.icon.ends_with(".png"));
+        }
+
+        // Reusing from disk must not re-fetch.
+        assert!(state.data.write().caches.images.remove(&url).is_some());
+        let second = client
+            .load_cover(&state, &url, Some(dir.path()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, first);
+
+        // Even when already cached in memory, a missing disk cache file must be saved as PNG.
+        let dir2 = tempfile::tempdir().unwrap();
+        let url2 = format!("{}/cover2.jpg", server.uri());
+        let mut jpeg2 = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut jpeg2, image::ImageFormat::Jpeg).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/cover2.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(jpeg2.into_inner()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        state
+            .data
+            .write()
+            .caches
+            .images
+            .insert(url2.clone(), img, *TTL_CACHE_DURATION);
+        let written = client
+            .load_cover(&state, &url2, Some(dir2.path()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.extension().and_then(|e| e.to_str()), Some("png"));
+        assert!(std::fs::read(&written)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
     #[cfg(feature = "image")]
